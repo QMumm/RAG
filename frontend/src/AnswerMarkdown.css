@@ -1,0 +1,39 @@
+.answer-text.answer-markdown { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.answer-markdown > :first-child { margin-top: 0; }
+.answer-markdown > :last-child { margin-bottom: 0; }
+.answer-markdown p { margin: 0 0 .85em; white-space: pre-wrap; }
+.answer-markdown h1, .answer-markdown h2, .answer-markdown h3, .answer-markdown h4, .answer-markdown h5, .answer-markdown h6 { margin: 1.25em 0 .55em; color: #304b37; line-height: 1.5; font-weight: 650; }
+.answer-markdown h1 { font-size: 1.4em; }
+.answer-markdown h2 { font-size: 1.25em; }
+.answer-markdown h3 { font-size: 1.1em; }
+.answer-markdown h4, .answer-markdown h5, .answer-markdown h6 { font-size: 1em; }
+.answer-markdown ul, .answer-markdown ol { margin: .5em 0 1em; padding-left: 1.65em; }
+.answer-markdown li { margin: .3em 0; }
+.answer-markdown li > p { margin-bottom: .4em; }
+.answer-markdown li > ul, .answer-markdown li > ol { margin-block: .3em; }
+.answer-markdown blockquote { margin: 1em 0; padding: .15em 0 .15em 1em; border-left: 3px solid #b8cdb5; color: #617565; }
+.answer-markdown blockquote > :last-child { margin-bottom: 0; }
+.answer-markdown a { color: #3b6c49; text-decoration: underline; text-underline-offset: 3px; }
+.answer-markdown a:hover { color: #254d30; }
+.answer-markdown .answer-citation { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; margin: 0 .1em; padding: .08em .3em; border: 1px solid #c6d8c3; border-radius: 4px; background: #edf4e9; color: #315c3d; font: 600 .85em var(--mono); line-height: 1.4; white-space: nowrap; vertical-align: baseline; cursor: pointer; }
+.answer-markdown .answer-citation:hover { border-color: #89aa85; background: #e1eddb; }
+.answer-markdown .answer-citation:focus-visible { outline: 2px solid #507b5c; outline-offset: 3px; }
+.answer-markdown a:focus-visible, .answer-markdown pre:focus-visible, .answer-markdown .answer-table-scroll:focus-visible { outline: 2px solid #78a487; outline-offset: 3px; }
+.answer-markdown code { padding: .12em .35em; border-radius: 4px; color: #3d5d45; background: #edf2ea; font-family: var(--mono); font-size: .9em; }
+.answer-markdown pre { max-width: 100%; margin: 1em 0; padding: 13px 15px; overflow-x: auto; border: 1px solid #e0e7dc; border-radius: 8px; background: #f6f8f3; white-space: pre; overflow-wrap: normal; line-height: 1.7; tab-size: 4; }
+.answer-markdown pre code { padding: 0; border-radius: 0; background: transparent; color: #344d3c; font-size: .88em; white-space: pre; overflow-wrap: normal; }
+.answer-markdown .answer-code-block { min-width: 0; max-width: 100%; margin: 1em 0; overflow: hidden; border: 1px solid #e0e7dc; border-radius: 8px; background: #f6f8f3; }
+.answer-markdown .answer-code-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; min-width: 0; min-height: 36px; padding: 4px 9px 4px 14px; border-bottom: 1px solid #e0e7dc; background: #eff4eb; color: #627565; }
+.answer-markdown .answer-code-language { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10px var(--mono); }
+.answer-markdown .answer-code-block pre { margin: 0; border: 0; border-radius: 0; }
+.answer-markdown .answer-code-block pre:focus-visible { outline-offset: -3px; }
+.answer-markdown .answer-table-scroll { max-width: 100%; margin: 1em 0; overflow-x: auto; border: 1px solid #dfe7da; border-radius: 8px; }
+.answer-markdown table { width: 100%; min-width: 320px; border-collapse: collapse; font-size: .92em; line-height: 1.7; }
+.answer-markdown th, .answer-markdown td { padding: 9px 12px; border-right: 1px solid #e5ebe1; border-bottom: 1px solid #e5ebe1; text-align: left; }
+.answer-markdown th { background: #eff4eb; color: #3f5a45; font-weight: 650; }
+.answer-markdown tr:last-child td { border-bottom: 0; }
+.answer-markdown th:last-child, .answer-markdown td:last-child { border-right: 0; }
+.answer-markdown hr { margin: 1.3em 0; border: 0; border-top: 1px solid #e2e8de; }
+.answer-markdown .contains-task-list { padding-left: .2em; list-style: none; }
+.answer-markdown .task-list-item input { margin-right: .5em; accent-color: #50765e; }
+@media (max-width: 700px) { .answer-markdown pre { padding: 10px 12px; }.answer-markdown th, .answer-markdown td { padding: 8px 10px; } }

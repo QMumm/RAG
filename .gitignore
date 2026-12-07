@@ -10,6 +10,8 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 frontend/*.tsbuildinfo
+/evaluation-report.json
+/evaluation-comparison.json
 
 # Secrets and local configuration
 .env
@@ -20,6 +22,8 @@ frontend/*.tsbuildinfo
 data/uploads/
 data/chroma/
 data/*.sqlite3
+model-settings.json
+.model-settings-*.tmp
 uploads/
 chroma/
 *.sqlite3

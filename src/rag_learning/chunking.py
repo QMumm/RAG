@@ -11,19 +11,25 @@ from .models import TextPage
 
 def _split_long_paragraph(text: str, max_chars: int) -> list[str]:
     pieces: list[str] = []
-    remaining = text.strip()
-    while len(remaining) > max_chars:
-        cut = remaining.rfind("。", 0, max_chars + 1)
-        if cut < max_chars // 2:
-            cut = remaining.rfind(" ", 0, max_chars + 1)
-        if cut < max_chars // 2:
-            cut = max_chars
+    text = text.strip()
+    start, end = 0, len(text)
+    while end - start > max_chars:
+        # Keep delimiters inside the emitted window and search the original
+        # string instead of copying the entire remaining paragraph each time.
+        minimum_cut = start + max_chars // 2
+        cut = text.rfind("。", start, start + max_chars)
+        if cut < minimum_cut:
+            cut = text.rfind(" ", start, start + max_chars)
+        if cut < minimum_cut:
+            cut = start + max_chars
         else:
             cut += 1
-        pieces.append(remaining[:cut].strip())
-        remaining = remaining[cut:].strip()
-    if remaining:
-        pieces.append(remaining)
+        pieces.append(text[start:cut].strip())
+        start = cut
+        while start < end and text[start].isspace():
+            start += 1
+    if start < end:
+        pieces.append(text[start:])
     return pieces
 
 
@@ -67,7 +73,11 @@ def chunk_pages(
             raw_paragraphs = re.split(r"\n\s*\n", page.text)
         paragraphs = [re.sub(r"\s+", " ", p).strip() for p in raw_paragraphs]
         paragraphs = [p for p in paragraphs if p]
-        expanded = [part for paragraph in paragraphs for part in _split_long_paragraph(paragraph, max_chars)]
+        expanded = [
+            part
+            for paragraph in paragraphs
+            for part in _split_long_paragraph(paragraph, max_chars)
+        ]
         current = ""
         for paragraph in expanded:
             candidate = f"{current}\n\n{paragraph}" if current else paragraph
@@ -77,7 +87,7 @@ def chunk_pages(
             if current:
                 result.append((current, page.page_number))
             prefix = current[-overlap:] if overlap and current else ""
-            current = f"{prefix}{paragraph}".strip()
+            current = f"{prefix}\n\n{paragraph}".strip() if prefix else paragraph
             while len(current) > max_chars:
                 result.append((current[:max_chars], page.page_number))
                 current = current[max_chars - overlap :] if overlap else current[max_chars:]

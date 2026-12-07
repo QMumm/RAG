@@ -1,0 +1,4 @@
+# Preserve evaluation source bytes and fingerprints across checkout platforms.
+data/evaluation/**/*.md text eol=lf
+data/evaluation/**/*.txt text eol=lf
+data/evaluation/**/*.json text eol=lf

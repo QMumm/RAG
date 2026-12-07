@@ -2,33 +2,48 @@
 
 from __future__ import annotations
 
-import re
 import math
+import re
+import unicodedata
 from collections import Counter
 from collections.abc import Sequence
+from heapq import nsmallest
 
 from .models import Chunk
+from .providers import validate_rerank_scores
 
 
 def tokenize(text: str) -> list[str]:
+    """Normalize term variants; punctuation alone is not shared lexical evidence."""
+    text = unicodedata.normalize("NFKC", text).casefold()
     try:
         import jieba
 
-        return [token.strip().lower() for token in jieba.cut(text) if token.strip()]
+        tokens = jieba.cut(text)
     except ImportError:
-        return re.findall(r"[\u4e00-\u9fff]|[a-zA-Z0-9]+", text.lower())
+        # Preserve the character-level Chinese fallback and Unicode words/numbers.
+        tokens = re.findall(r"[\u4e00-\u9fff]|[^\W_]+", text)
+    return [
+        token.strip() for token in tokens
+        if any(character.isalnum() for character in token)
+    ]
 
 
 class BM25Retriever:
     def __init__(self):
         self.chunks: list[Chunk] = []
         self._tokens: list[list[str]] = []
+        self._postings: dict[str, list[int]] = {}
         self._index = None
 
     def rebuild(self, chunks: Sequence[Chunk]) -> None:
         self.chunks = list(chunks)
         self._tokens = [tokenize(chunk.text) for chunk in self.chunks]
-        if not self.chunks:
+        self._postings = {}
+        for index, tokens in enumerate(self._tokens):
+            for term in set(tokens):
+                self._postings.setdefault(term, []).append(index)
+        if not self.chunks or not any(self._tokens):
             self._index = None
             return
         try:
@@ -38,21 +53,32 @@ class BM25Retriever:
         except ImportError:
             self._index = _SimpleBM25(self._tokens)
 
-    def search(self, query: str, limit: int) -> list[tuple[Chunk, float]]:
-        if self._index is None:
+    def search(
+        self, query: str, limit: int, *, document_ids: set[str] | None = None,
+    ) -> list[tuple[Chunk, float]]:
+        """Rank selected documents with the existing corpus-wide IDF before truncation."""
+        if self._index is None or (document_ids is not None and not document_ids):
             return []
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
-        query_terms = set(query_tokens)
+        matching_indices: set[int] = set()
+        for term in set(query_tokens):
+            matching_indices.update(self._postings.get(term, ()))
+        if document_ids is not None:
+            matching_indices = {
+                index for index in matching_indices
+                if self.chunks[index].document_id in document_ids
+            }
+        if not matching_indices:
+            return []
+        # Keep corpus-wide BM25 scores, including zero and negative matches.
+        # Postings avoid rescanning every chunk's text; the heap bounds top-k work.
         scores = self._index.get_scores(query_tokens)
-        ranked_matches = (
-            (index, float(score))
-            for index, score in enumerate(scores)
-            if query_terms.intersection(self._tokens[index])
+        ranked = nsmallest(
+            limit, matching_indices, key=lambda index: (-float(scores[index]), index),
         )
-        ranked = sorted(ranked_matches, key=lambda item: (-item[1], item[0]))
-        return [(self.chunks[index], score) for index, score in ranked[:limit]]
+        return [(self.chunks[index], float(scores[index])) for index in ranked]
 
 
 class _SimpleBM25:
@@ -75,11 +101,16 @@ class _SimpleBM25:
     def get_scores(self, query_tokens: list[str]) -> list[float]:
         scores = [0.0] * len(self.corpus)
         for index, frequencies in enumerate(self.term_frequencies):
-            length_norm = self.k1 * (1 - self.b + self.b * self.lengths[index] / self.average_length) if self.average_length else 0
+            length_norm = (
+                self.k1 * (1 - self.b + self.b * self.lengths[index] / self.average_length)
+                if self.average_length else 0
+            )
             for term in query_tokens:
                 frequency = frequencies.get(term, 0)
                 if frequency:
-                    scores[index] += self.idf[term] * frequency * (self.k1 + 1) / (frequency + length_norm)
+                    scores[index] += (
+                        self.idf[term] * frequency * (self.k1 + 1) / (frequency + length_norm)
+                    )
         return scores
 
 
@@ -91,6 +122,8 @@ def reciprocal_rank_fusion(
     rrf_k: int = 60,
 ) -> list[Chunk]:
     """Fuse rankings by stable chunk ID, with one-based ranks and deterministic tie-breaking."""
+    if rrf_k < 0:
+        raise ValueError("rrf_k must be nonnegative")
     scores: dict[str, float] = {}
     ranks: dict[str, dict[str, int]] = {}
     for source, results in (("bm25", bm25_results), ("vector", vector_results)):
@@ -123,9 +156,9 @@ def reciprocal_rank_fusion(
 def apply_reranking(query: str, candidates: Sequence[Chunk], reranker, top_k: int) -> list[Chunk]:
     if not candidates:
         return []
-    scores = reranker.score(query, [chunk.text for chunk in candidates])
-    if len(scores) != len(candidates):
-        raise ValueError("Reranker returned a different number of scores than requested")
+    scores = validate_rerank_scores(
+        reranker.score(query, [chunk.text for chunk in candidates]), len(candidates)
+    )
     ranked = sorted(
         zip(candidates, scores, strict=True),
         key=lambda item: (-float(item[1]), -(item[0].rank_score or 0.0), item[0].chunk_id),

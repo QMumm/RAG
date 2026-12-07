@@ -11,13 +11,37 @@ def test_chunks_respect_size_and_keep_page_metadata():
     assert chunks
     assert all(len(text) <= 100 for text, _ in chunks)
     assert {page for _, page in chunks} == {3, 4}
-    assert any(text[-20:] == next_text[:20] for (text, page), (next_text, next_page) in zip(chunks, chunks[1:]) if page == next_page)
+    assert any(
+        text[-20:] == next_text[:20]
+        for (text, page), (next_text, next_page) in zip(chunks, chunks[1:])
+        if page == next_page
+    )
 
 
 def test_paragraphs_are_grouped_until_limit():
     chunks = chunk_pages([TextPage("alpha\n\nbeta\n\ngamma")], max_chars=12, overlap=0)
 
     assert chunks == [("alpha\n\nbeta", None), ("gamma", None)]
+
+
+def test_overlapping_paragraphs_preserve_word_boundaries():
+    text = "a" * 75 + " tail\n\nhead " + "b" * 40
+
+    chunks = chunk_pages([TextPage(text, page_number=2)], max_chars=100, overlap=20)
+
+    assert len(chunks) == 2
+    assert "tail\n\nhead" in chunks[1][0]
+    assert all("tailhead" not in chunk for chunk, _ in chunks)
+    assert all(len(chunk) <= 100 and page == 2 for chunk, page in chunks)
+
+
+def test_paragraph_separator_is_counted_toward_the_chunk_limit():
+    text = "a" * 90 + " tail\n\nhead " + "b" * 90
+
+    chunks = chunk_pages([TextPage(text)], max_chars=100, overlap=20)
+
+    assert all(len(chunk) <= 100 for chunk, _ in chunks)
+    assert any("tail\n\nhead" in chunk for chunk, _ in chunks)
 
 
 def test_fixed_strategy_creates_overlapping_windows():

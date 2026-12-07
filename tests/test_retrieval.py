@@ -1,7 +1,10 @@
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from rag_learning.models import Chunk
+from rag_learning.providers import ProviderError
 from rag_learning.retrieval import BM25Retriever, apply_reranking, reciprocal_rank_fusion
 
 
@@ -41,10 +44,43 @@ def test_reranker_changes_order_and_preserves_ranks():
     assert result[0].rerank_score == 0.9
 
 
+@pytest.mark.parametrize("scores", [
+    None, [], [True], ["0.5"], [None], [float("nan")], [float("inf")],
+])
+def test_reranking_rejects_invalid_scores_from_any_adapter(scores):
+    reranker = SimpleNamespace(score=lambda query, documents: scores)
+
+    with pytest.raises(ProviderError) as captured:
+        apply_reranking("query", [chunk("a")], reranker, top_k=1)
+
+    assert captured.value.category == "invalid_response"
+
+
 def test_rrf_ignores_candidates_without_metadata():
     fused = reciprocal_rank_fusion([], [("unknown", 0.1)], {}, rrf_k=60)
 
     assert fused == []
+
+
+@pytest.mark.parametrize("rrf_k", [-1, -60])
+@pytest.mark.parametrize("has_candidates", [False, True])
+def test_rrf_rejects_negative_smoothing_before_ranking(rrf_k, has_candidates):
+    candidate = chunk("a")
+    results = [(candidate, 1.0)] if has_candidates else []
+
+    with pytest.raises(ValueError, match="rrf_k must be nonnegative"):
+        reciprocal_rank_fusion(results, [], {"a": candidate}, rrf_k=rrf_k)
+
+
+def test_rrf_accepts_zero_smoothing_with_one_based_ranks():
+    chunks = {key: chunk(key) for key in ("a", "b")}
+
+    fused = reciprocal_rank_fusion(
+        [(chunks["a"], 1.0), (chunks["b"], 0.5)], [], chunks, rrf_k=0,
+    )
+
+    assert [candidate.chunk_id for candidate in fused] == ["a", "b"]
+    assert [candidate.rank_score for candidate in fused] == [1.0, 0.5]
 
 
 def test_bm25_returns_single_document_matches_even_when_scores_are_negative(monkeypatch):
@@ -53,7 +89,10 @@ def test_bm25_returns_single_document_matches_even_when_scores_are_negative(monk
             self.corpus = corpus
 
         def get_scores(self, query_tokens):
-            return [-0.5 if set(query_tokens).intersection(tokens) else 0.0 for tokens in self.corpus]
+            return [
+                -0.5 if set(query_tokens).intersection(tokens) else 0.0
+                for tokens in self.corpus
+            ]
 
     monkeypatch.setitem(sys.modules, "rank_bm25", SimpleNamespace(BM25Okapi=NegativeScoreBM25))
     retriever = BM25Retriever()

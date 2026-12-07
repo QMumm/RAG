@@ -3,18 +3,43 @@
 from __future__ import annotations
 
 import uuid
-from functools import wraps
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import perf_counter
 from typing import Protocol
 
+from .answer_format import clean_answer
 from .chunking import chunk_pages
 from .config import Settings
-from .ingestion import parse_document
+from .context import build_context_windows
+from .conversation import conversation_answer_question, normalize_history
+from .ingestion import DocumentParseError, parse_document
+from .model_catalog import list_provider_models
+from .model_settings import (
+    ModelCatalogRequest,
+    ModelSettingsRequest,
+    ModelTestRequest,
+    apply_model_settings,
+    connection_values,
+    public_model_settings,
+    save_model_settings,
+)
 from .models import Chunk, Document
-from .providers import EmbeddingProvider, GenerationProvider, Reranker
+from .observability import record_stage
+from .providers import (
+    EmbeddingProvider,
+    GenerationProvider,
+    ProviderError,
+    Reranker,
+    create_embedder,
+    create_generator,
+    create_reranker,
+    validate_rerank_scores,
+)
 from .retrieval import BM25Retriever, apply_reranking, reciprocal_rank_fusion
 
 
@@ -28,6 +53,18 @@ def _serialized(method):
     return wrapper
 
 
+@dataclass(frozen=True)
+class _PreparedQuery:
+    """Request-owned evidence and provider captured before releasing the index lock."""
+
+    question: str
+    context: str
+    generator: GenerationProvider
+    sources: list[dict[str, object]]
+    debug: dict[str, object] | None
+    started: float
+
+
 class Repository(Protocol):
     def add_document(self, document: Document, chunks: list[Chunk]) -> None: ...
     def list_documents(self) -> list[Document]: ...
@@ -38,13 +75,51 @@ class Repository(Protocol):
     def get_chunks(self, chunk_ids: list[str]) -> dict[str, Chunk]: ...
     def get_index_fingerprint(self) -> str | None: ...
     def set_index_fingerprint(self, fingerprint: str) -> None: ...
+    def set_index_state(self, fingerprint: str, collection_name: str) -> None: ...
+    def replace_chunks_and_index_state(
+        self, chunks: list[Chunk], fingerprint: str, collection_name: str,
+    ) -> None: ...
+    def is_index_dirty(self) -> bool: ...
+    def set_index_dirty(self, dirty: bool) -> None: ...
 
 
 class VectorStore(Protocol):
     def upsert(self, chunks: list[Chunk], embeddings: list[list[float]]) -> None: ...
-    def query(self, embedding: list[float], limit: int) -> list[tuple[str, float]]: ...
+    def query(
+        self, embedding: list[float], limit: int, *, document_ids: Sequence[str] | None = None,
+    ) -> list[tuple[str, float]]: ...
     def delete(self, chunk_ids: list[str]) -> None: ...
     def count(self) -> int: ...
+    def matches_chunk_ids(self, chunk_ids: Sequence[str]) -> bool: ...
+    def replace(
+        self,
+        chunks: list[Chunk],
+        embeddings: list[list[float]],
+        commit: Callable[[str], None],
+    ) -> None: ...
+
+
+class IndexRebuildError(RuntimeError):
+    """A replacement index could not be committed; the active index is unchanged."""
+
+
+class IndexMismatchError(RuntimeError):
+    """The active index needs rebuilding before it can be used safely."""
+
+
+class DocumentScopeError(ValueError):
+    """The requested document selection is empty or invalid."""
+
+
+class DocumentScopeNotFoundError(LookupError):
+    """At least one selected document no longer exists."""
+
+
+class EmbeddingValidationError(ProviderError, ValueError):
+    """The provider response cannot supply the requested embeddings."""
+
+    def __init__(self, message: str):
+        super().__init__(message, category="invalid_response")
 
 
 class RAGService:
@@ -65,23 +140,145 @@ class RAGService:
         self.reranker = reranker
         self._lock = RLock()
         self.bm25 = BM25Retriever()
-        self.bm25.rebuild(repository.all_chunks())
+        chunks = repository.all_chunks()
+        self.bm25.rebuild(chunks)
         stored_fingerprint = repository.get_index_fingerprint()
-        if stored_fingerprint is None and not repository.all_chunks():
+        if stored_fingerprint is None and not chunks:
             repository.set_index_fingerprint(embedder.fingerprint)
             stored_fingerprint = embedder.fingerprint
         self.index_mismatch = stored_fingerprint != embedder.fingerprint
+        self.index_dirty = repository.is_index_dirty()
+        if not vector_store.matches_chunk_ids([chunk.chunk_id for chunk in chunks]):
+            # Equal counts do not prove the vectors belong to these chunks.
+            # Persist any inconsistency until a verified rebuild repairs it.
+            self._set_index_dirty(True)
+
+    def _set_index_dirty(self, dirty: bool) -> None:
+        # Stay conservative in memory if persisting or clearing this marker fails.
+        if dirty:
+            self.index_dirty = True
+        self.repository.set_index_dirty(dirty)
+        self.index_dirty = dirty
+
+    @_serialized
+    def model_settings(self) -> dict:
+        return public_model_settings(
+            self.settings, needs_rebuild=self.index_mismatch or self.index_dirty,
+        )
+
+    @_serialized
+    def update_model_settings(self, request: ModelSettingsRequest) -> dict:
+        candidate = apply_model_settings(self.settings, request)
+        # Prepare every changed adapter first. Failure leaves both active providers
+        # and the on-disk snapshot unchanged.
+        def changed(role):
+            return connection_values(candidate, role) != connection_values(self.settings, role)
+
+        with record_stage("model_configuration"):
+            embedder = create_embedder(candidate) if changed("embedding") else self.embedder
+            generator = create_generator(candidate) if changed("generation") else self.generator
+            reranker = create_reranker(candidate) if changed("rerank") else self.reranker
+            mismatch = self.repository.get_index_fingerprint() != embedder.fingerprint
+            save_model_settings(candidate)
+            self.settings = candidate
+            self.embedder, self.generator, self.reranker = embedder, generator, reranker
+            self.index_mismatch = mismatch
+        return self.model_settings()
+
+    def test_model_connection(self, request: ModelTestRequest) -> dict:
+        # Snapshot configuration under the lock, then probe independently without
+        # changing providers, index state or saved settings.
+        with self._lock:
+            candidate = apply_model_settings(self.settings, request, target=request.target)
+        started = perf_counter()
+        with record_stage("model_connection_test"):
+            if request.target == "embedding":
+                vectors = create_embedder(candidate).embed(["RAG connection test"])
+                if len(vectors) != 1:
+                    raise EmbeddingValidationError("Embedding test requires exactly one vector")
+            elif request.target == "generation":
+                create_generator(candidate).generate(
+                    "Reply with OK.", "This is a connection test. No user documents are included.",
+                )
+            elif candidate.rerank_provider != "none":
+                scores = create_reranker(candidate).score("RAG", ["RAG connection test"])
+                validate_rerank_scores(scores, 1)
+            else:
+                raise ValueError("Reranking is disabled")
+        return {
+            "status": "ok", "target": request.target,
+            "duration_ms": round((perf_counter() - started) * 1000, 2),
+        }
+
+    def list_models(self, request: ModelCatalogRequest) -> dict:
+        if request.target not in {"generation", "embedding"}:
+            raise ValueError("Model catalogs support generation or embedding")
+        with self._lock:
+            active = {
+                role: connection_values(self.settings, role)
+                for role in ("generation", "embedding", "rerank")
+            }
+            # Catalog requests need no selected model. Supply an internal value
+            # only for the existing connection validator; no provider is built.
+            connection = request.connection.model_copy(update={
+                "model": request.connection.model.strip() or active[request.target]["model"],
+            })
+            candidate_request = ModelSettingsRequest.model_validate({
+                **active, request.target: connection,
+            })
+            candidate = apply_model_settings(
+                self.settings, candidate_request, target=request.target,
+            )
+            values = connection_values(candidate, request.target)
+        with record_stage("model_catalog"):
+            result = list_provider_models(
+                values["provider"], values["base_url"], values["api_key"], request.target,
+            )
+        return {**result, "target": request.target}
+
+    def _refresh_bm25(self) -> None:
+        with record_stage("bm25"):
+            self.bm25.rebuild(self.repository.all_chunks())
+
+    def _require_clean_index(self) -> None:
+        if self.index_dirty:
+            raise IndexMismatchError(
+                "Stored chunks and the vector index may be inconsistent. "
+                "Rebuild the index with POST /api/v1/index/rebuild."
+            )
+
+    def _embed_chunks(self, chunks: list[Chunk]) -> list[list[float]]:
+        """Bound model requests for both uploads and rebuilds, preserving chunk order."""
+        all_vectors: list[list[float]] = []
+        batch_size = 64
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            with record_stage("embedding"):
+                vectors = self.embedder.embed([chunk.text for chunk in batch])
+                if len(vectors) != len(batch):
+                    raise EmbeddingValidationError(
+                        "Embedding provider returned a different number of vectors than requested"
+                    )
+            all_vectors.extend(vectors)
+        return all_vectors
 
     @_serialized
     def ingest(self, filename: str, content: bytes) -> Document:
+        self._require_clean_index()
         if self.index_mismatch:
-            raise RuntimeError("Embedding configuration changed. Rebuild the index before uploading documents.")
+            raise IndexMismatchError(
+                "Embedding configuration changed. Rebuild the index before uploading documents."
+            )
         if len(content) > self.settings.max_upload_bytes:
             raise ValueError(f"File exceeds the {self.settings.max_upload_bytes}-byte upload limit")
-        pages = parse_document(filename, content)
-        pieces = chunk_pages(pages, max_chars=self.settings.chunk_size, overlap=self.settings.chunk_overlap)
-        if not pieces:
-            raise ValueError("No text chunks were created from this file")
+        with record_stage("parse"):
+            pages = parse_document(filename, content)
+        with record_stage("chunking"):
+            pieces = chunk_pages(
+                pages, max_chars=self.settings.chunk_size, overlap=self.settings.chunk_overlap
+            )
+            if not pieces:
+                raise ValueError("No text chunks were created from this file")
 
         document_id = str(uuid.uuid4())
         safe_name = Path(filename).name.replace("\x00", "") or "upload"
@@ -95,9 +292,7 @@ class RAGService:
             )
             for index, (text, page) in enumerate(pieces)
         ]
-        vectors = self.embedder.embed([chunk.text for chunk in chunks])
-        if len(vectors) != len(chunks):
-            raise ValueError("Embedding provider returned a different number of vectors than requested")
+        vectors = self._embed_chunks(chunks)
 
         document = Document(
             document_id=document_id,
@@ -107,24 +302,46 @@ class RAGService:
             chunk_count=len(chunks),
             created_at=datetime.now(UTC).isoformat(),
         )
-        stored_path.write_bytes(content)
-        saved = False
+        self._set_index_dirty(True)
+        metadata_attempted = False
         index_attempted = False
         try:
-            self.repository.add_document(document, chunks)
-            saved = True
+            with record_stage("upload_write"):
+                stored_path.write_bytes(content)
+            metadata_attempted = True
+            with record_stage("metadata_write"):
+                self.repository.add_document(document, chunks)
             index_attempted = True
-            self.vector_store.upsert(chunks, vectors)
+            with record_stage("vector_write"):
+                self.vector_store.upsert(chunks, vectors)
+            self._refresh_bm25()
+            self._set_index_dirty(False)
         except Exception:
+            cleanup_failed = False
+            if index_attempted:
+                try:
+                    with record_stage("vector_rollback"):
+                        self.vector_store.delete([chunk.chunk_id for chunk in chunks])
+                except Exception:
+                    cleanup_failed = True
             try:
-                if index_attempted:
-                    self.vector_store.delete([chunk.chunk_id for chunk in chunks])
-            finally:
-                if saved:
-                    self.repository.delete_document(document_id)
-                stored_path.unlink(missing_ok=True)
+                with record_stage("upload_rollback"):
+                    stored_path.unlink(missing_ok=True)
+            except Exception:
+                cleanup_failed = True
+            if metadata_attempted:
+                try:
+                    with record_stage("metadata_rollback"):
+                        self.repository.delete_document(document_id)
+                except Exception:
+                    cleanup_failed = True
+            try:
+                self._refresh_bm25()
+            except Exception:
+                cleanup_failed = True
+            if not cleanup_failed:
+                self._set_index_dirty(False)
             raise
-        self.bm25.rebuild(self.repository.all_chunks())
         return document
 
     def list_documents(self) -> list[Document]:
@@ -136,44 +353,223 @@ class RAGService:
         if document is None:
             return False
         chunks = self.repository.chunks_for_document(document_id)
-        self.vector_store.delete([chunk.chunk_id for chunk in chunks])
-        self.repository.delete_document(document_id)
-        Path(document.stored_path).unlink(missing_ok=True)
-        self.bm25.rebuild(self.repository.all_chunks())
+        was_dirty = self.index_dirty
+        self._set_index_dirty(True)
+        try:
+            with record_stage("vector_delete"):
+                self.vector_store.delete([chunk.chunk_id for chunk in chunks])
+            with record_stage("upload_delete"):
+                Path(document.stored_path).unlink(missing_ok=True)
+            with record_stage("metadata_delete"):
+                self.repository.delete_document(document_id)
+        finally:
+            self._refresh_bm25()
+        if not was_dirty:
+            self._set_index_dirty(False)
         return True
 
+    def _reparse_chunks(self) -> list[Chunk]:
+        """Prepare fresh chunks from retained uploads without touching the active state."""
+        chunks: list[Chunk] = []
+        upload_dir = self.settings.upload_dir.resolve()
+        for document in self.repository.list_documents():
+            try:
+                source_path = Path(document.stored_path).resolve()
+                if not source_path.is_relative_to(upload_dir):
+                    raise OSError("Source is outside the upload directory")
+                content = source_path.read_bytes()
+            except OSError as exc:
+                raise DocumentParseError(
+                    "The original upload is unavailable. "
+                    "Re-upload the document to refresh its text."
+                ) from exc
+            with record_stage("parse"):
+                pages = parse_document(document.filename, content)
+            with record_stage("chunking"):
+                pieces = chunk_pages(
+                    pages, max_chars=self.settings.chunk_size, overlap=self.settings.chunk_overlap,
+                )
+                if not pieces:
+                    raise DocumentParseError("No text chunks were created from the original upload")
+                chunks.extend(
+                    Chunk(
+                        chunk_id=f"{document.document_id}:{index}",
+                        document_id=document.document_id, source=document.filename,
+                        text=text, page_number=page,
+                    )
+                    for index, (text, page) in enumerate(pieces)
+                )
+        return chunks
+
     @_serialized
-    def rebuild_index(self) -> int:
-        """Build into this embedding provider's collection, then commit its fingerprint."""
-        chunks = self.repository.all_chunks()
-        batch_size = 64
-        for start in range(0, len(chunks), batch_size):
-            batch = chunks[start : start + batch_size]
-            vectors = self.embedder.embed([chunk.text for chunk in batch])
-            if len(vectors) != len(batch):
-                raise ValueError("Embedding provider returned a different number of vectors than requested")
-            self.vector_store.upsert(batch, vectors)
-        self.repository.set_index_fingerprint(self.embedder.fingerprint)
+    def rebuild_index(self, *, reparse_documents: bool = False) -> int:
+        """Build an isolated replacement and commit its pointer and fingerprint together."""
+        chunks = self._reparse_chunks() if reparse_documents else self.repository.all_chunks()
+        all_vectors = self._embed_chunks(chunks)
+        replacement_bm25 = None
+        if reparse_documents:
+            # Prepare the lexical snapshot before committing either persistent store.
+            replacement_bm25 = BM25Retriever()
+            with record_stage("bm25"):
+                replacement_bm25.rebuild(chunks)
+        else:
+            self._refresh_bm25()
+
+        def commit_replacement(name: str) -> None:
+            with record_stage("index_commit"):
+                if reparse_documents:
+                    self.repository.replace_chunks_and_index_state(
+                        chunks, self.embedder.fingerprint, name,
+                    )
+                else:
+                    self.repository.set_index_state(self.embedder.fingerprint, name)
+
+        try:
+            with record_stage("vector_write"):
+                self.vector_store.replace(chunks, all_vectors, commit_replacement)
+        except Exception as exc:
+            raise IndexRebuildError(
+                "Index rebuild could not be committed. The previous index was preserved. "
+                "Check local storage and retry POST /api/v1/index/rebuild."
+            ) from exc
         self.index_mismatch = False
+        self.index_dirty = False
+        if replacement_bm25 is not None:
+            self.bm25 = replacement_bm25
         return len(chunks)
 
+    @_serialized
     def health(self) -> dict[str, object]:
+        embedding_model = (
+            self.settings.openai_embedding_model
+            if self.settings.embedding_provider == "openai"
+            else self.settings.embedding_model
+        )
         return {
-            "status": "needs_rebuild" if self.index_mismatch else "ok",
+            "status": "needs_rebuild" if self.index_mismatch or self.index_dirty else "ok",
             "documents": len(self.repository.list_documents()),
-            "chunks": len(self.repository.all_chunks()),
+            "chunks": len(self.bm25.chunks),
             "indexed_vectors": self.vector_store.count(),
-            "embedding_fingerprint": self.embedder.fingerprint,
+            "embedding_model": f"{self.settings.embedding_provider}:{embedding_model}",
         }
 
-    @_serialized
-    def query(self, question: str, *, top_k: int | None = None, include_debug: bool = False) -> dict[str, object]:
+    def query(
+        self, question: str, *, top_k: int | None = None, include_debug: bool = False,
+        document_ids: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> dict[str, object]:
+        turns = normalize_history(history)
+        retrieval_question = question
+        generator = None
+        started = None
+        rewrite_ms = 0.0
+        if turns:
+            # Resolve references outside the index lock. Both model calls belong
+            # to this request, even if workbench settings change in the meantime.
+            with self._lock:
+                question, document_ids, selected = self._query_scope(question, document_ids)
+                if not self.bm25.chunks or (selected is not None and not any(
+                    chunk.document_id in selected for chunk in self.bm25.chunks
+                )):
+                    return self._prepare_query(
+                        question, top_k=top_k, include_debug=include_debug,
+                        document_ids=document_ids,
+                    )
+                generator = self.generator
+            started = perf_counter()
+            with record_stage("query_rewrite"):
+                retrieval_question = generator.rewrite_query(question, turns)
+                if (
+                    not isinstance(retrieval_question, str) or not retrieval_question.strip()
+                    or len(retrieval_question) > 4000
+                ):
+                    raise ProviderError(
+                        "Query rewriting returned no usable question", category="invalid_response",
+                    )
+                retrieval_question = retrieval_question.strip()
+            rewrite_ms = (perf_counter() - started) * 1000
+        prepared = self._prepare_query(
+            retrieval_question, top_k=top_k, include_debug=include_debug,
+            document_ids=document_ids,
+        )
+        if turns:
+            debug = prepared.get("debug") if isinstance(prepared, dict) else prepared.debug
+            if debug is not None:
+                debug["query_context"] = {
+                    "retrieval_question": retrieval_question, "history_turns": len(turns),
+                }
+                debug["timings_ms"]["query_rewrite"] = round(rewrite_ms, 2)
+                debug["timings_ms"]["total"] = round((perf_counter() - started) * 1000, 2)
+            if not isinstance(prepared, dict):
+                prepared = replace(
+                    prepared, question=conversation_answer_question(
+                        question, retrieval_question, turns,
+                    ), generator=generator, started=started,
+                )
+        if isinstance(prepared, dict):
+            return prepared
+        # Generation only consumes this request's captured evidence/provider. A slow
+        # or disconnected caller must not keep edited questions or writes waiting.
+        stage_started = perf_counter()
+        with record_stage("generation"):
+            raw_answer = prepared.generator.generate(prepared.question, prepared.context)
+            try:
+                answer = clean_answer(raw_answer)
+            except ValueError as exc:
+                raise ProviderError(
+                    "Generation response contains no usable answer", category="invalid_response",
+                ) from exc
+        if prepared.debug is not None:
+            prepared.debug["timings_ms"]["generation"] = round(
+                (perf_counter() - stage_started) * 1000, 2,
+            )
+            prepared.debug["timings_ms"]["total"] = round(
+                (perf_counter() - prepared.started) * 1000, 2,
+            )
+        return {"answer": answer, "sources": prepared.sources, "debug": prepared.debug}
+
+    def _query_scope(
+        self, question: str, document_ids: list[str] | None,
+    ) -> tuple[str, list[str] | None, set[str] | None]:
+        """Validate under the index lock, again after any slow query rewrite."""
+        self._require_clean_index()
         if self.index_mismatch:
-            raise RuntimeError("Embedding configuration changed. Rebuild the index with POST /api/v1/index/rebuild.")
+            raise IndexMismatchError(
+                "Embedding configuration changed. "
+                "Rebuild the index with POST /api/v1/index/rebuild."
+            )
         question = question.strip()
         if not question:
             raise ValueError("Question must not be empty")
-        if not self.repository.all_chunks():
+        if len(question) > 4000:
+            raise ValueError("Question must contain 1 to 4000 characters")
+        selected_ids: list[str] | None = None
+        selected: set[str] | None = None
+        if document_ids is not None:
+            if not isinstance(document_ids, list) or not 1 <= len(document_ids) <= 100:
+                raise DocumentScopeError("Select between 1 and 100 document identifiers")
+            if any(
+                not isinstance(value, str) or not value.strip() or len(value.strip()) > 128
+                for value in document_ids
+            ):
+                raise DocumentScopeError("Document identifiers must contain 1 to 128 characters")
+            selected_ids = list(dict.fromkeys(value.strip() for value in document_ids))
+            selected = set(selected_ids)
+            if any(self.repository.get_document(value) is None for value in selected_ids):
+                raise DocumentScopeNotFoundError("One or more selected documents no longer exist")
+        return question, selected_ids, selected
+
+    @_serialized
+    def _prepare_query(
+        self, question: str, *, top_k: int | None = None, include_debug: bool = False,
+        document_ids: list[str] | None = None,
+    ) -> _PreparedQuery | dict[str, object]:
+        question, selected_ids, selected = self._query_scope(question, document_ids)
+        # Mutations refresh this snapshot while holding the same service lock.
+        chunks = self.bm25.chunks
+        if not chunks or (selected is not None and not any(
+            chunk.document_id in selected for chunk in chunks
+        )):
             return {
                 "answer": "当前知识库中没有找到相关资料。",
                 "sources": [],
@@ -181,8 +577,13 @@ class RAGService:
                     {
                         "stages": {"bm25": [], "vector": [], "rrf": [], "rerank": []},
                         "rerank_enabled": self.settings.rerank_provider != "none",
-                        "timings_ms": {"bm25": 0.0, "vector": 0.0, "rrf": 0.0, "rerank": 0.0, "generation": 0.0, "total": 0.0},
-                        "candidate_counts": {"bm25": 0, "vector": 0, "rrf": 0, "rerank": 0, "final": 0},
+                        "timings_ms": {
+                            "bm25": 0.0, "vector": 0.0, "rrf": 0.0,
+                            "rerank": 0.0, "generation": 0.0, "total": 0.0,
+                        },
+                        "candidate_counts": {
+                            "bm25": 0, "vector": 0, "rrf": 0, "rerank": 0, "final": 0,
+                        },
                     }
                     if include_debug
                     else None
@@ -193,33 +594,72 @@ class RAGService:
         timings: dict[str, float] = {}
         started = perf_counter()
         stage_started = perf_counter()
-        bm25_results = self.bm25.search(question, candidates)
+        with record_stage("bm25"):
+            bm25_results = (
+                self.bm25.search(question, candidates, document_ids=selected)
+                if selected is not None else self.bm25.search(question, candidates)
+            )
         timings["bm25"] = (perf_counter() - stage_started) * 1000
         stage_started = perf_counter()
-        query_vectors = self.embedder.embed([question])
-        if len(query_vectors) != 1:
-            raise ValueError("Embedding provider did not return exactly one query vector")
-        vector_results = self.vector_store.query(query_vectors[0], candidates)
+        with record_stage("embedding"):
+            query_vectors = self.embedder.embed([question])
+            if len(query_vectors) != 1:
+                raise EmbeddingValidationError(
+                    "Embedding provider did not return exactly one query vector"
+                )
+        with record_stage("vector_search"):
+            vector_results = (
+                self.vector_store.query(query_vectors[0], candidates, document_ids=selected_ids)
+                if selected_ids is not None
+                else self.vector_store.query(query_vectors[0], candidates)
+            )
         timings["vector"] = (perf_counter() - stage_started) * 1000
         stage_started = perf_counter()
-        ids = [chunk.chunk_id for chunk, _ in bm25_results] + [chunk_id for chunk_id, _ in vector_results]
-        chunks_by_id = self.repository.get_chunks(ids)
-        fused = reciprocal_rank_fusion(
-            bm25_results, vector_results, chunks_by_id, rrf_k=self.settings.rrf_k
-        )
+        ids = [chunk.chunk_id for chunk, _ in bm25_results] + [
+            chunk_id for chunk_id, _ in vector_results
+        ]
+        with record_stage("metadata_read"):
+            chunks_by_id = self.repository.get_chunks(ids)
+            if any(chunk_id not in chunks_by_id for chunk_id in ids):
+                self._set_index_dirty(True)
+                raise IndexMismatchError(
+                    "Stored chunks and the vector index are inconsistent. "
+                    "Rebuild the index with POST /api/v1/index/rebuild."
+                )
+            if selected is not None:
+                # Keep metadata authoritative even if an adapter returns an out-of-scope ID.
+                chunks_by_id = {
+                    chunk_id: chunk for chunk_id, chunk in chunks_by_id.items()
+                    if chunk.document_id in selected
+                }
+                bm25_results = [
+                    (chunks_by_id[chunk.chunk_id], score) for chunk, score in bm25_results
+                    if chunk.chunk_id in chunks_by_id
+                ]
+                vector_results = [
+                    (chunk_id, distance) for chunk_id, distance in vector_results
+                    if chunk_id in chunks_by_id
+                ]
+        with record_stage("rrf"):
+            fused = reciprocal_rank_fusion(
+                bm25_results, vector_results, chunks_by_id, rrf_k=self.settings.rrf_k
+            )
         timings["rrf"] = (perf_counter() - stage_started) * 1000
         rerank_enabled = self.settings.rerank_provider != "none"
         stage_started = perf_counter()
-        reranked = (
-            apply_reranking(question, fused[:candidates], self.reranker, candidates)
-            if rerank_enabled
-            else []
-        )
+        reranked = []
+        if rerank_enabled:
+            with record_stage("rerank"):
+                reranked = apply_reranking(question, fused[:candidates], self.reranker, candidates)
         timings["rerank"] = (perf_counter() - stage_started) * 1000
         ranked = reranked[:top_k] if rerank_enabled else fused[:top_k]
-        if not ranked:
+        windows = build_context_windows(ranked, chunks, document_ids=selected)
+        if not windows:
             return {
-                "answer": "当前知识库中没有找到相关资料。",
+                "answer": (
+                    "当前检索片段超出上下文预算，请减小文本块长度后重新解析资料。"
+                    if ranked else "当前知识库中没有找到相关资料。"
+                ),
                 "sources": [],
                 "debug": self._debug_payload(
                     include_debug=include_debug,
@@ -235,22 +675,23 @@ class RAGService:
                 ),
             }
         context = "\n\n".join(
-            f"[来源: {chunk.source}{f', 第 {chunk.page_number} 页' if chunk.page_number else ''}]\n{chunk.text}"
-            for chunk in ranked
+            f"[来源 {index}: {window.anchor.source}]\n{window.text}"
+            for index, window in enumerate(windows, start=1)
         )
-        stage_started = perf_counter()
-        answer = self.generator.generate(question, context)
-        timings["generation"] = (perf_counter() - stage_started) * 1000
         sources = [
             {
-                "chunk_id": chunk.chunk_id,
-                "document_id": chunk.document_id,
-                "filename": chunk.source,
-                "page_number": chunk.page_number,
-                "text": chunk.text,
-                "score": chunk.rerank_score if self.settings.rerank_provider != "none" else chunk.rank_score,
+                "chunk_id": window.anchor.chunk_id,
+                "chunk_ids": list(window.chunk_ids),
+                "document_id": window.anchor.document_id,
+                "filename": window.anchor.source,
+                "page_number": window.page_number,
+                "page_end": window.page_end,
+                "text": window.text,
+                "score": (
+                    window.anchor.rerank_score if rerank_enabled else window.anchor.rank_score
+                ),
             }
-            for chunk in ranked
+            for window in windows
         ]
         debug = self._debug_payload(
             include_debug=include_debug,
@@ -262,9 +703,9 @@ class RAGService:
             chunks_by_id=chunks_by_id,
             timings=timings,
             started=started,
-            final_count=len(ranked),
+            final_count=len(windows),
         )
-        return {"answer": answer, "sources": sources, "debug": debug}
+        return _PreparedQuery(question, context, self.generator, sources, debug, started)
 
     @staticmethod
     def _debug_payload(
@@ -283,7 +724,9 @@ class RAGService:
         if not include_debug:
             return None
 
-        def candidate(chunk: Chunk, rank: int, score: float | None, score_label: str) -> dict[str, object]:
+        def candidate(
+            chunk: Chunk, rank: int, score: float | None, score_label: str,
+        ) -> dict[str, object]:
             return {
                 "rank": rank,
                 "chunk_id": chunk.chunk_id,
@@ -300,7 +743,9 @@ class RAGService:
         ]
         # Chroma returns cosine distance: smaller values indicate closer vectors.
         vector = [
-            candidate(chunks_by_id[chunk_id], rank, float(distance), "cosine distance (lower is better)")
+            candidate(
+                chunks_by_id[chunk_id], rank, float(distance), "cosine distance (lower is better)",
+            )
             for rank, (chunk_id, distance) in enumerate(vector_results, start=1)
             if chunk_id in chunks_by_id
         ]

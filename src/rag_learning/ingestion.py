@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .models import TextPage
+from .text_quality import extract_pdf_text
 
 SUPPORTED_SUFFIXES = {".txt", ".md", ".pdf", ".docx"}
 
@@ -13,10 +14,41 @@ class DocumentParseError(ValueError):
     pass
 
 
+def _docx_text_blocks(element, parent) -> list[str]:
+    """Read body/cell blocks in order, visiting each merged table cell once."""
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    blocks: list[str] = []
+    for child in element.iterchildren():
+        if isinstance(child, CT_P):
+            text = Paragraph(child, parent).text
+            if text.strip():
+                blocks.append(text)
+        elif isinstance(child, CT_Tbl):
+            table = Table(child, parent)
+            seen_cells = set()
+            for row in table.rows:
+                cells: list[str] = []
+                for cell in row.cells:
+                    if cell._tc in seen_cells:
+                        continue
+                    seen_cells.add(cell._tc)
+                    text = "\n\n".join(_docx_text_blocks(cell._tc, cell))
+                    if text.strip():
+                        cells.append(text)
+                if cells:
+                    blocks.append("\t".join(cells))
+    return blocks
+
+
 def parse_document(filename: str, content: bytes) -> list[TextPage]:
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
-        raise DocumentParseError(f"Unsupported file type. Allowed extensions: {', '.join(sorted(SUPPORTED_SUFFIXES))}")
+        allowed = ", ".join(sorted(SUPPORTED_SUFFIXES))
+        raise DocumentParseError(f"Unsupported file type. Allowed extensions: {allowed}")
     if not content:
         raise DocumentParseError("The uploaded file is empty")
 
@@ -28,25 +60,28 @@ def parse_document(filename: str, content: bytes) -> list[TextPage]:
         pages = [TextPage(text=text)]
     elif suffix == ".pdf":
         try:
+            import io
+
             from pypdf import PdfReader
 
-            import io
-
             reader = PdfReader(io.BytesIO(content))
-            pages = [TextPage(text=page.extract_text() or "", page_number=index + 1) for index, page in enumerate(reader.pages)]
+            pages = [
+                TextPage(text=extract_pdf_text(page), page_number=index + 1)
+                for index, page in enumerate(reader.pages)
+            ]
         except Exception as exc:
-            raise DocumentParseError(f"Could not read PDF: {exc}") from exc
+            raise DocumentParseError("Could not read PDF. Check that the file is valid.") from exc
     else:
         try:
-            from docx import Document as DocxDocument
-
             import io
 
+            from docx import Document as DocxDocument
+
             document = DocxDocument(io.BytesIO(content))
-            paragraphs = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
-            pages = [TextPage(text="\n\n".join(paragraphs))]
+            blocks = _docx_text_blocks(document.element.body, document)
+            pages = [TextPage(text="\n\n".join(blocks))]
         except Exception as exc:
-            raise DocumentParseError(f"Could not read DOCX: {exc}") from exc
+            raise DocumentParseError("Could not read DOCX. Check that the file is valid.") from exc
 
     if not any(page.text.strip() for page in pages):
         raise DocumentParseError("No searchable text was found in the uploaded file")

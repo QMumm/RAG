@@ -28,6 +28,59 @@ def test_parse_docx():
     assert "DOCX 教学内容" in parse_document("lesson.docx", buffer.getvalue())[0].text
 
 
+def test_parse_docx_table_only_document():
+    document = DocxDocument()
+    document.add_table(rows=1, cols=1).cell(0, 0).text = "Table evidence"
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    assert parse_document("table.docx", buffer.getvalue())[0].text == "Table evidence"
+
+
+def test_parse_docx_keeps_paragraph_and_table_order():
+    document = DocxDocument()
+    document.add_paragraph("Before table")
+    table = document.add_table(rows=2, cols=2)
+    for row, values in zip(table.rows, (("Topic", "Evidence"), ("RAG", "Facts")), strict=True):
+        for cell, value in zip(row.cells, values, strict=True):
+            cell.text = value
+    document.add_paragraph("After table")
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    assert parse_document("mixed.docx", buffer.getvalue())[0].text == (
+        "Before table\n\nTopic\tEvidence\n\nRAG\tFacts\n\nAfter table"
+    )
+
+
+def test_parse_docx_keeps_nested_table_order():
+    document = DocxDocument()
+    cell = document.add_table(rows=1, cols=1).cell(0, 0)
+    cell.text = "Before nested table"
+    cell.add_table(rows=1, cols=1).cell(0, 0).text = "Nested evidence"
+    cell.add_paragraph("After nested table")
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    assert parse_document("nested.docx", buffer.getvalue())[0].text == (
+        "Before nested table\n\nNested evidence\n\nAfter nested table"
+    )
+
+
+@pytest.mark.parametrize("direction", ["horizontal", "vertical"])
+def test_parse_docx_does_not_repeat_merged_cell_text(direction):
+    document = DocxDocument()
+    table = document.add_table(rows=2, cols=2)
+    target = table.cell(0, 1) if direction == "horizontal" else table.cell(1, 0)
+    table.cell(0, 0).merge(target).text = "Merged cell evidence"
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    text = parse_document("merged.docx", buffer.getvalue())[0].text
+
+    assert text.count("Merged cell evidence") == 1
+
+
 def test_parse_pdf_retains_page_number():
     writer = PdfWriter()
     writer.add_blank_page(width=72, height=72)

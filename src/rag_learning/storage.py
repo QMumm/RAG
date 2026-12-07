@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Sequence
+import uuid
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .models import Chunk, Document
@@ -16,11 +18,16 @@ class SQLiteRepository:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -127,6 +134,62 @@ class SQLiteRepository:
                 (fingerprint,),
             )
 
+    def get_index_collection_name(self) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key='index_collection_name'"
+            ).fetchone()
+        return row["value"] if row else None
+
+    def is_index_dirty(self) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key='index_dirty'"
+            ).fetchone()
+        return row is not None and row["value"] != "0"
+
+    def set_index_dirty(self, dirty: bool) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO settings(key, value) VALUES('index_dirty', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("1" if dirty else "0",),
+            )
+
+    def set_index_state(self, fingerprint: str, collection_name: str) -> None:
+        """Commit a verified index and clear incomplete-mutation state atomically."""
+        with self._connect() as connection:
+            connection.executemany(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [
+                    ("embedding_fingerprint", fingerprint),
+                    ("index_collection_name", collection_name),
+                    ("index_dirty", "0"),
+                ],
+            )
+
+    def replace_chunks_and_index_state(
+        self, chunks: Sequence[Chunk], fingerprint: str, collection_name: str,
+    ) -> None:
+        """Commit reparsed text and its verified vector collection in one transaction."""
+        positions: dict[str, int] = {}
+        rows = []
+        for chunk in chunks:
+            index = positions.get(chunk.document_id, 0)
+            positions[chunk.document_id] = index + 1
+            rows.append((chunk.chunk_id, chunk.document_id, chunk.source,
+                         chunk.text, chunk.page_number, index))
+        with self._connect() as connection:
+            connection.execute("DELETE FROM chunks")
+            connection.executemany("INSERT INTO chunks VALUES (?, ?, ?, ?, ?, ?)", rows)
+            connection.executemany(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [("embedding_fingerprint", fingerprint),
+                 ("index_collection_name", collection_name), ("index_dirty", "0")],
+            )
+
     @staticmethod
     def _document(row: sqlite3.Row) -> Document:
         return Document(
@@ -143,7 +206,11 @@ class SQLiteRepository:
 
 
 class ChromaVectorStore:
-    def __init__(self, persist_dir: Path, fingerprint: str):
+    _ID_PAGE_SIZE = 1000
+
+    def __init__(
+        self, persist_dir: Path, fingerprint: str, *, collection_name: str | None = None
+    ):
         try:
             import chromadb
         except ImportError as exc:
@@ -151,30 +218,116 @@ class ChromaVectorStore:
         persist_dir.mkdir(parents=True, exist_ok=True)
         collection_suffix = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:12]
         self._client = chromadb.PersistentClient(path=str(persist_dir))
-        self._collection = self._client.get_or_create_collection(
-            name=f"rag_chunks_{collection_suffix}", metadata={"hnsw:space": "cosine"}
-        )
+        if collection_name is not None:
+            # A persisted pointer must never silently become an empty index.
+            self._collection = self._client.get_collection(name=collection_name)
+        else:
+            self._collection = self._client.get_or_create_collection(
+                name=f"rag_chunks_{collection_suffix}", metadata={"hnsw:space": "cosine"}
+            )
 
     def upsert(self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]) -> None:
         if not chunks:
             return
         if len(chunks) != len(embeddings):
             raise ValueError("Each chunk must have exactly one embedding")
-        self._collection.upsert(
-            ids=[chunk.chunk_id for chunk in chunks],
-            embeddings=[list(vector) for vector in embeddings],
-            metadatas=[{"document_id": chunk.document_id, "source": chunk.source} for chunk in chunks],
-        )
+        batch_size = self._client.get_max_batch_size()
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            self._collection.upsert(
+                ids=[chunk.chunk_id for chunk in batch],
+                embeddings=[list(vector) for vector in embeddings[start : start + batch_size]],
+                metadatas=[
+                    {"document_id": chunk.document_id, "source": chunk.source} for chunk in batch
+                ],
+            )
 
-    def query(self, embedding: Sequence[float], limit: int) -> list[tuple[str, float]]:
-        result = self._collection.query(query_embeddings=[list(embedding)], n_results=limit)
+    def query(
+        self, embedding: Sequence[float], limit: int, *, document_ids: Sequence[str] | None = None,
+    ) -> list[tuple[str, float]]:
+        if document_ids is not None and not document_ids:
+            return []
+        filters = (
+            {"where": {"document_id": {"$in": list(document_ids)}}}
+            if document_ids is not None else {}
+        )
+        result = self._collection.query(
+            query_embeddings=[list(embedding)], n_results=limit, **filters,
+        )
         ids = result.get("ids", [[]])[0]
         distances = result.get("distances", [[]])[0]
         return list(zip(ids, distances, strict=False))
 
     def delete(self, chunk_ids: Sequence[str]) -> None:
         if chunk_ids:
-            self._collection.delete(ids=list(chunk_ids))
+            batch_size = self._client.get_max_batch_size()
+            for start in range(0, len(chunk_ids), batch_size):
+                self._collection.delete(ids=list(chunk_ids[start : start + batch_size]))
 
     def count(self) -> int:
         return int(self._collection.count())
+
+    def matches_chunk_ids(self, chunk_ids: Sequence[str]) -> bool:
+        """Verify the complete ID set without loading embeddings or documents."""
+        remaining = set(chunk_ids)
+        count = int(self._collection.count())
+        if len(remaining) != len(chunk_ids) or count != len(remaining):
+            return False
+        for offset in range(0, count, self._ID_PAGE_SIZE):
+            limit = min(self._ID_PAGE_SIZE, count - offset)
+            ids = self._collection.get(limit=limit, offset=offset, include=[])["ids"]
+            page_ids = set(ids)
+            if len(ids) != limit or len(page_ids) != limit or not page_ids.issubset(remaining):
+                return False
+            remaining.difference_update(page_ids)
+        return not remaining and int(self._collection.count()) == count
+
+    def replace(
+        self,
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]],
+        commit: Callable[[str], None],
+    ) -> None:
+        """Build and verify a fresh collection before durably selecting it.
+
+        ``commit`` must atomically persist the collection name and fingerprint.
+        The caller serializes this operation with other access to the store.
+        """
+        if len(chunks) != len(embeddings):
+            raise ValueError("Each chunk must have exactly one embedding")
+        expected_ids = {chunk.chunk_id for chunk in chunks}
+        if len(expected_ids) != len(chunks):
+            raise ValueError("Replacement chunks must have unique IDs")
+
+        old_collection = self._collection
+        staging = self._client.create_collection(
+            name=f"rag_chunks_{uuid.uuid4().hex}", metadata={"hnsw:space": "cosine"}
+        )
+        try:
+            batch_size = self._client.get_max_batch_size()
+            for start in range(0, len(chunks), batch_size):
+                batch = chunks[start : start + batch_size]
+                staging.upsert(
+                    ids=[chunk.chunk_id for chunk in batch],
+                    embeddings=[list(vector) for vector in embeddings[start : start + batch_size]],
+                    metadatas=[
+                        {"document_id": chunk.document_id, "source": chunk.source}
+                        for chunk in batch
+                    ],
+                )
+            count = int(staging.count())
+            actual_ids: list[str] = []
+            for start in range(0, count, batch_size):
+                actual_ids.extend(staging.get(limit=batch_size, offset=start, include=[])["ids"])
+            if count != len(chunks) or len(actual_ids) != count or set(actual_ids) != expected_ids:
+                raise ValueError("Replacement vector index does not match stored chunk IDs")
+            commit(staging.name)
+        except Exception:
+            with suppress(Exception):
+                self._client.delete_collection(name=staging.name)
+            raise
+
+        # No external calls between the durable commit and the in-memory switch.
+        self._collection = staging
+        with suppress(Exception):
+            self._client.delete_collection(name=old_collection.name)

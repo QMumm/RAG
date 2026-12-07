@@ -1,7 +1,10 @@
+from dataclasses import replace
+
 import pytest
 from fastapi.testclient import TestClient
 
 from rag_learning.api import create_app
+from rag_learning.providers import ProviderError
 from test_service import make_service
 
 
@@ -42,6 +45,26 @@ def test_api_rejects_invalid_file_extension(tmp_path):
     assert "Unsupported file type" in response.json()["detail"]
 
 
+def test_query_rejects_whitespace_only_question_as_client_error(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    with TestClient(create_app(service)) as client:
+        response = client.post("/api/v1/query", json={"question": " \t\n "})
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Question must contain non-whitespace characters"
+
+
+def test_query_strips_surrounding_whitespace_before_generation(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    service.ingest("lesson.txt", b"A short lesson about retrieval.")
+
+    with TestClient(create_app(service)) as client:
+        response = client.post("/api/v1/query", json={"question": "  retrieval?  "})
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "依据检索资料回答：retrieval?。"
+
+
 def test_chunk_preview_supports_markdown_heading_strategy(tmp_path):
     service, _, _ = make_service(tmp_path)
     with TestClient(create_app(service)) as client:
@@ -71,3 +94,44 @@ def test_chunk_preview_rejects_invalid_parameters(tmp_path, parameters):
             files={"file": ("lesson.txt", b"example")},
         )
     assert result.status_code == 422
+
+
+def test_query_provider_failure_does_not_disclose_upstream_url(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    service.ingest("lesson.txt", b"A short lesson about retrieval.")
+
+    class BrokenGenerator:
+        def generate(self, question, context):
+            raise ProviderError(
+                "Generation API failed: connection refused at "
+                "https://tenant.internal.example/chat?tenant=private-route"
+            )
+
+    service.generator = BrokenGenerator()
+    with TestClient(create_app(service)) as client:
+        response = client.post("/api/v1/query", json={"question": "retrieval?"})
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == (
+        "The configured RAG provider could not complete the request. "
+        "Check provider availability and credentials."
+    )
+    assert "tenant.internal.example" not in response.text
+    assert "private-route" not in response.text
+
+
+def test_health_does_not_disclose_embedding_provider_url(tmp_path):
+    service, _, _ = make_service(tmp_path)
+    service.settings = replace(
+        service.settings,
+        ollama_base_url="https://tenant.internal.example/api?token=private-token",
+    )
+
+    with TestClient(create_app(service)) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["embedding_model"] == "ollama:bge-m3"
+    assert "embedding_fingerprint" not in response.json()
+    assert "tenant.internal.example" not in response.text
+    assert "private-token" not in response.text
