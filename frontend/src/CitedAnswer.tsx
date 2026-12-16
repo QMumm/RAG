@@ -40,10 +40,25 @@ export function CitedAnswer({ text, sources, onNavigate }: { text: string; sourc
     selection.trigger.scrollIntoView?.({ block: 'center', inline: 'nearest' });
   };
 
+  const allExpanded = sources.length > 0 && expanded.length === sources.length;
+  const toggleAllSources = () => {
+    setExpanded(allExpanded ? [] : sources.map((_, idx) => idx));
+  };
+
   return <>
     <AnswerMarkdown text={text} citations={citations} />
     {sources.length > 0 && <div className="citations-block">
-      <div className="citations-heading"><span>参考来源</span><span>{sources.length} 个片段</span></div>
+      <div className="citations-heading">
+        <span className="citations-heading-title">参考来源</span>
+        <div className="citations-heading-meta">
+          <span>{sources.length} 个片段</span>
+          {sources.length > 1 && (
+            <button type="button" className="citations-toggle-all" onClick={toggleAllSources}>
+              {allExpanded ? '收起全部' : '展开全部'}
+            </button>
+          )}
+        </div>
+      </div>
       {sources.map((source, index) => {
         const isOpen = expanded.includes(index);
         const page = pageLabel(source);

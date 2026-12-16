@@ -3,7 +3,7 @@ import { validateConversationHistory, type ConversationTurn } from './conversati
 
 export type ChatEntry = {
   id: string; question: string; result: QueryResult | null; createdAt: string; scope: string;
-  status: 'pending' | 'complete' | 'failed' | 'stopped'; documentIds?: string[]; restored?: boolean; history?: ConversationTurn[];
+  status: 'pending' | 'complete' | 'failed' | 'stopped'; documentIds?: string[]; restored?: boolean; history?: ConversationTurn[]; topK?: number;
 };
 export type ConversationSnapshot = {
   chat: ChatEntry[]; draft: string; selectedDocumentIds: string[]; inspectedEntryId: string | null;
@@ -44,6 +44,11 @@ function page(value: unknown): number | null {
   return value;
 }
 
+function topK(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 20) throw new Error('Invalid top_k');
+  return value;
+}
+
 function citation(value: unknown): Citation {
   const source = record(value);
   const pageNumber = page(source.page_number);
@@ -75,6 +80,7 @@ function chatEntry(value: unknown): ChatEntry {
     scope: string(item.scope), status,
     ...(item.documentIds === undefined ? {} : { documentIds: documentIds(item.documentIds, false) }),
     ...(item.history === undefined ? {} : { history: validateConversationHistory(item.history) }),
+    ...(item.topK === undefined ? {} : { topK: topK(item.topK) }),
   };
 }
 

@@ -32,3 +32,15 @@ class Document:
     size_bytes: int
     chunk_count: int
     created_at: str
+
+
+@dataclass(frozen=True)
+class DocumentChunkPage:
+    document: Document
+    total_chars: int
+    min_chars: int | None
+    max_chars: int | None
+    max_page: int | None
+    matched_count: int
+    page: int
+    chunks: list[tuple[int, Chunk]]

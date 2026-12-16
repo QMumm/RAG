@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
+from collections.abc import Generator, Iterator
 from contextlib import asynccontextmanager
+from threading import Lock
 from time import perf_counter
 from typing import Annotated, Literal
 
+from anyio import CancelScope
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +26,7 @@ from pydantic import (
 )
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from .chunking import chunk_pages
 from .config import Settings
@@ -102,6 +106,44 @@ class APIError(HTTPException):
         self.code = code
 
 
+class _QueryEventIterator(Iterator[str]):
+    """Serialize advancing and closing a generator shared with worker threads."""
+
+    def __init__(self, events: Generator[str, None, None]):
+        self._events = events
+        self._lock = Lock()
+
+    def __next__(self) -> str:
+        with self._lock:
+            return next(self._events)
+
+    def close(self) -> None:
+        with self._lock:
+            self._events.close()
+
+
+class _QueryStreamingResponse(StreamingResponse):
+    """Close the sync SSE iterator even when ASGI cancels a send or loses the peer."""
+
+    def __init__(self, events: Generator[str, None, None]):
+        self._events = _QueryEventIterator(events)
+        super().__init__(
+            self._events,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette's threadpool adapter does not propagate cancellation to
+            # sync generators. Shield cleanup from an already cancelled scope;
+            # the iterator lock also handles native Task.cancel during next().
+            with CancelScope(shield=True):
+                await run_in_threadpool(self._events.close)
+
+
 def _error_response(request: Request, status_code: int, detail: str, code: str, **kwargs):
     request.state.error_code = code
     return JSONResponse(
@@ -109,6 +151,30 @@ def _error_response(request: Request, status_code: int, detail: str, code: str, 
         content={"detail": detail, "code": code, "request_id": get_request_id()},
         **kwargs,
     )
+
+
+def _prefers_event_stream(accept: str) -> bool:
+    qualities: dict[str, float] = {}
+    for item in accept.lower().split(","):
+        media_type, *parameters = item.split(";")
+        quality = 1.0
+        for parameter in parameters:
+            name, _, value = parameter.partition("=")
+            if name.strip() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+                if not 0 <= quality <= 1:
+                    quality = 0.0
+        media_type = media_type.strip()
+        qualities[media_type] = max(qualities.get(media_type, 0.0), quality)
+    # Keep JSON as the default unless the client explicitly requests SSE.
+    stream_quality = qualities.get("text/event-stream", 0.0)
+    json_quality = qualities.get(
+        "application/json", qualities.get("application/*", qualities.get("*/*", 0.0)),
+    )
+    return stream_quality > 0 and stream_quality >= json_quality
 
 
 class ConversationTurnRequest(BaseModel):
@@ -152,18 +218,23 @@ def create_service(settings: Settings | None = None) -> RAGService:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     embedder, generator, reranker = create_providers(settings)
     repository = SQLiteRepository(settings.sqlite_path)
-    return RAGService(
-        settings=settings,
-        repository=repository,
-        vector_store=ChromaVectorStore(
-            settings.chroma_dir,
-            repository.get_index_fingerprint() or embedder.fingerprint,
-            collection_name=repository.get_index_collection_name(),
-        ),
-        embedder=embedder,
-        generator=generator,
-        reranker=reranker,
+    vector_store = ChromaVectorStore(
+        settings.chroma_dir,
+        repository.get_index_fingerprint() or embedder.fingerprint,
+        collection_name=repository.get_index_collection_name(),
     )
+    try:
+        return RAGService(
+            settings=settings,
+            repository=repository,
+            vector_store=vector_store,
+            embedder=embedder,
+            generator=generator,
+            reranker=reranker,
+        )
+    except BaseException:
+        vector_store.close()
+        raise
 
 
 def create_app(service: RAGService | None = None) -> FastAPI:
@@ -172,7 +243,12 @@ def create_app(service: RAGService | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.service = service or create_service()
-        yield
+        try:
+            yield
+        finally:
+            if service is None:
+                with CancelScope(shield=True):
+                    await run_in_threadpool(app.state.service.close)
 
     app = FastAPI(
         title="RAG 学习项目",
@@ -240,7 +316,7 @@ def create_app(service: RAGService | None = None) -> FastAPI:
         allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "DELETE"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Accept"],
         expose_headers=["X-Request-ID"],
     )
 
@@ -384,14 +460,145 @@ def create_app(service: RAGService | None = None) -> FastAPI:
             for document in get_service().list_documents()
         ]
 
+    @app.get("/api/v1/documents/{document_id}/chunks")
+    def get_document_chunks(
+        document_id: str,
+        page: int | None = Query(default=None, ge=1),
+        page_size: int | None = Query(default=None, ge=1, le=100),
+        q: str | None = Query(default=None, max_length=500),
+    ):
+        payload = get_service().get_document_chunks(
+            document_id, page=page, page_size=page_size, query=q,
+        )
+        if payload is None:
+            raise APIError(404, "Document not found", "DOCUMENT_NOT_FOUND")
+        return payload
+
     @app.delete("/api/v1/documents/{document_id}", status_code=204)
     def delete_document(document_id: str):
         if not get_service().delete_document(document_id):
             raise APIError(404, "Document not found", "DOCUMENT_NOT_FOUND")
         return None
 
+    def _sse_event(payload: dict[str, object]) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n"
+
+    def _stream_query(request: QueryRequest, *, route_path: str) -> StreamingResponse:
+        question = request.question.strip()
+        if not question:
+            raise APIError(
+                422, "Question must contain non-whitespace characters", "VALIDATION_ERROR",
+            )
+        service_instance = get_service()
+        request_id = get_request_id() or uuid.uuid4().hex
+        history_payload = (
+            [turn.model_dump() for turn in request.history] if request.history else None
+        )
+
+        def generate_events():
+            started = perf_counter()
+            terminal_status = 200
+            terminal_code: str | None = None
+            error_type: str | None = None
+            completed = False
+            stream = service_instance.query_stream(
+                question,
+                top_k=request.top_k,
+                include_debug=request.include_debug,
+                document_ids=request.document_ids,
+                history=history_payload,
+            )
+            try:
+                while True:
+                    try:
+                        with request_id_context(request_id):
+                            event = next(stream)
+                    except StopIteration:
+                        completed = True
+                        return
+                    except DocumentScopeError as exc:
+                        terminal_status, terminal_code, error_type = (
+                            422, "VALIDATION_ERROR", type(exc).__name__,
+                        )
+                        completed = True
+                        yield _sse_event({
+                            "type": "error", "status": 422, "code": "VALIDATION_ERROR",
+                            "detail": "Invalid document query scope", "request_id": request_id,
+                        })
+                        return
+                    except DocumentScopeNotFoundError as exc:
+                        terminal_status, terminal_code, error_type = (
+                            404, "DOCUMENT_NOT_FOUND", type(exc).__name__,
+                        )
+                        completed = True
+                        yield _sse_event({
+                            "type": "error", "status": 404, "code": "DOCUMENT_NOT_FOUND",
+                            "detail": "Selected documents are no longer available",
+                            "request_id": request_id,
+                        })
+                        return
+                    except IndexMismatchError as exc:
+                        terminal_status, terminal_code, error_type = (
+                            409, "INDEX_REBUILD_REQUIRED", type(exc).__name__,
+                        )
+                        completed = True
+                        yield _sse_event({
+                            "type": "error", "status": 409, "code": "INDEX_REBUILD_REQUIRED",
+                            "detail": str(exc), "request_id": request_id,
+                        })
+                        return
+                    except (ProviderError, ValueError) as exc:
+                        terminal_status, terminal_code, error_type = (
+                            502, "PROVIDER_UNAVAILABLE", type(exc).__name__,
+                        )
+                        completed = True
+                        yield _sse_event({
+                            "type": "error", "status": 502, "code": "PROVIDER_UNAVAILABLE",
+                            "detail": PROVIDER_ERROR_DETAIL, "request_id": request_id,
+                        })
+                        return
+                    except Exception as exc:
+                        terminal_status, terminal_code, error_type = (
+                            500, "INTERNAL_ERROR", type(exc).__name__,
+                        )
+                        completed = True
+                        yield _sse_event({
+                            "type": "error", "status": 500, "code": "INTERNAL_ERROR",
+                            "detail": INTERNAL_ERROR_DETAIL, "request_id": request_id,
+                        })
+                        return
+                    if event.get("type") == "done":
+                        # Clients may stop reading immediately after this terminal frame.
+                        completed = True
+                    yield _sse_event(event)
+            finally:
+                with request_id_context(request_id):
+                    try:
+                        stream.close()
+                    finally:
+                        if not completed and terminal_code is None:
+                            terminal_code = "CLIENT_DISCONNECTED"
+                        log_event(
+                            "stream_completed",
+                            level=logging.ERROR if terminal_status >= 500 else logging.INFO,
+                            method="POST",
+                            route=route_path,
+                            status_code=terminal_status,
+                            code=terminal_code,
+                            duration_ms=round((perf_counter() - started) * 1000, 3),
+                            error_type=error_type,
+                        )
+
+        return _QueryStreamingResponse(generate_events())
+
+    @app.post("/api/v1/query/stream")
+    def query_stream(request: QueryRequest):
+        return _stream_query(request, route_path="/api/v1/query/stream")
+
     @app.post("/api/v1/query")
-    def query(request: QueryRequest):
+    def query(http_request: Request, request: QueryRequest):
+        if _prefers_event_stream(http_request.headers.get("accept", "")):
+            return _stream_query(request, route_path="/api/v1/query")
         question = request.question.strip()
         if not question:
             raise APIError(

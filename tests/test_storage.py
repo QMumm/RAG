@@ -226,6 +226,27 @@ def test_replacement_verifies_full_id_set_before_commit(
     assert [collection.name for collection in store._client.list_collections()] == [old_name]
 
 
+def test_replacement_verifies_query_reader_before_commit(indexed_store, monkeypatch):
+    store, repository, _ = indexed_store
+    old_name = store._collection.name
+    original_query = Collection.query
+
+    def broken_staging_query(collection, **kwargs):
+        if collection.name != old_name:
+            raise RuntimeError("simulated HNSW reader failure")
+        return original_query(collection, **kwargs)
+
+    monkeypatch.setattr(Collection, "query", broken_staging_query)
+    with pytest.raises(RuntimeError, match="HNSW reader failure"):
+        store.replace(
+            [chunk("new")], [[0.0, 1.0]],
+            lambda name: repository.set_index_state("new-model", name),
+        )
+
+    assert repository.get_index_collection_name() == old_name
+    assert store.query([1.0, 0.0], 1) == [("old", 0.0)]
+
+
 def test_empty_replacement_removes_stale_vectors_and_survives_restart(indexed_store):
     store, repository, persist_dir = indexed_store
     store.replace([], [], lambda name: repository.set_index_state("new-model", name))

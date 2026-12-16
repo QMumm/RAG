@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, LoaderCircle, Settings2, X } from 'lucide-react';
+import { Check, Eye, EyeOff, LoaderCircle, Settings2, X } from 'lucide-react';
 import { api, ApiError, type ModelCatalog, type ModelCatalogTarget, type ModelConfiguration, type ModelConfigurationInput, type ModelEndpointInput, type ModelTarget } from './api';
 
 const targets: { id: ModelTarget; title: string; description: string }[] = [
@@ -97,6 +97,7 @@ export function ModelSettings({ onClose, onSaved }: {
   const [needsRebuild, setNeedsRebuild] = useState(false);
   const [testResults, setTestResults] = useState<Partial<Record<ModelTarget, number>>>({});
   const [catalogs, setCatalogs] = useState<Partial<Record<ModelCatalogTarget, ModelCatalog>>>({});
+  const [visibleKeys, setVisibleKeys] = useState<Partial<Record<ModelTarget, boolean>>>({});
 
   useEffect(() => {
     active.current = true;
@@ -233,6 +234,7 @@ export function ModelSettings({ onClose, onSaved }: {
       setNeedsRebuild(settings.index_requires_rebuild);
       setTestResults({});
       setCatalogs({});
+      setVisibleKeys({});
       setSuccess('模型配置已保存并生效。');
       await onSaved(settings);
     } catch (failure) {
@@ -244,7 +246,12 @@ export function ModelSettings({ onClose, onSaved }: {
   };
 
   return (
-    <div className="settings-overlay" onDragOver={(event) => event.stopPropagation()} onDrop={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+    <div
+      className="settings-overlay"
+      onClick={(event) => { if (event.target === event.currentTarget && !busyRef.current) onClose(); }}
+      onDragOver={(event) => event.stopPropagation()}
+      onDrop={(event) => { event.preventDefault(); event.stopPropagation(); }}
+    >
       <div ref={panel} className="settings-panel" role="dialog" aria-modal="true" aria-labelledby="model-settings-title" aria-describedby="model-settings-description">
         <div className="settings-heading"><div><span className="eyebrow">MODEL CONNECTIONS</span><h2 id="model-settings-title"><Settings2 size={20} />模型设置</h2></div><button ref={closeButton} type="button" className="icon-button" aria-label="关闭模型设置" disabled={busy !== null} onClick={onClose}><X size={19} /></button></div>
         <p id="model-settings-description" className="settings-intro">分别连接回答、向量和重排模型。回答支持 Ollama、OpenAI Chat / Responses、Anthropic 和 Gemini；按服务商提供的协议填写地址、模型名与密钥。</p>
@@ -277,7 +284,7 @@ export function ModelSettings({ onClose, onSaved }: {
               {draft.provider === 'fastembed' && <p>使用中文小型向量模型在本机 CPU 上检索。首次使用需下载模型，之后可离线运行；无需启动 Ollama。</p>}
               {isRemote && <label htmlFor={`${id}-url`}>服务地址<input id={`${id}-url`} aria-label="服务地址" aria-describedby={`${id}-url-help`} type="url" required value={draft.base_url} onChange={(event) => update(id, { base_url: event.target.value })} placeholder={protocol?.baseUrl ?? (draft.provider === 'ollama' ? 'http://127.0.0.1:11434' : draft.provider === 'cohere' ? 'https://api.cohere.com/v2' : 'http://127.0.0.1:1234/v1')} autoComplete="off" /><small id={`${id}-url-help`}>{protocol?.help ?? (draft.provider === 'openai' ? '填写 API 根地址，例如 http://127.0.0.1:1234/v1；应用追加 /embeddings。' : draft.provider === 'ollama' ? '例如 http://127.0.0.1:11434，不需要 /api 后缀。' : '填写支持 /rerank 的 API 根地址。')}</small></label>}
               {needsModel && <label htmlFor={`${id}-model`}>模型名称<input id={`${id}-model`} required value={draft.model} onChange={(event) => update(id, { model: event.target.value })} placeholder={protocol ? `例如 ${protocol.model}，以服务实际开放的模型为准` : id === 'embedding' ? '例如 bge-m3 或向量模型 ID' : '重排模型 ID 或本地模型路径'} autoComplete="off" /></label>}
-              {isRemote && <><label htmlFor={`${id}-key`}>API Key<input id={`${id}-key`} aria-label="API Key" aria-describedby={`${id}-key-help`} type="password" value={draft.api_key ?? ''} disabled={draft.clear_api_key} onChange={(event) => update(id, { api_key: event.target.value })} placeholder={canKeepKey ? '已配置，留空保留' : draft.api_key_configured ? '服务已更换，请重新填写' : '无鉴权服务可留空'} autoComplete="new-password" spellCheck={false} /><small id={`${id}-key-help`}>{keyHelp}</small></label>{draft.api_key_configured && <label className="settings-clear-key"><input type="checkbox" checked={draft.clear_api_key ?? false} onChange={(event) => update(id, { clear_api_key: event.target.checked, api_key: '' })} />清除已保存的密钥</label>}</>}
+              {isRemote && <><label htmlFor={`${id}-key`}>API Key<span className="settings-key-input-wrap"><input id={`${id}-key`} aria-label="API Key" aria-describedby={`${id}-key-help`} type={visibleKeys[id] ? 'text' : 'password'} value={draft.api_key ?? ''} disabled={draft.clear_api_key} onChange={(event) => update(id, { api_key: event.target.value })} placeholder={canKeepKey ? '已配置，留空保留' : draft.api_key_configured ? '服务已更换，请重新填写' : '无鉴权服务可留空'} autoComplete="new-password" spellCheck={false} /><button type="button" className="settings-key-toggle" aria-label={visibleKeys[id] ? `隐藏${title}密钥` : `显示${title}密钥`} aria-pressed={Boolean(visibleKeys[id])} disabled={draft.clear_api_key} onClick={() => setVisibleKeys((current) => ({ ...current, [id]: !current[id] }))}>{visibleKeys[id] ? <EyeOff size={15} /> : <Eye size={15} />}</button></span><small id={`${id}-key-help`}>{keyHelp}</small></label>{draft.api_key_configured && <label className="settings-clear-key"><input type="checkbox" checked={draft.clear_api_key ?? false} onChange={(event) => update(id, { clear_api_key: event.target.checked, api_key: '' })} />清除已保存的密钥</label>}</>}
               {catalog && <div className="settings-catalog">
                 {catalog.models.length > 0 && <label htmlFor={`${id}-available-model`}>可用模型<select id={`${id}-available-model`} value={catalog.models.some((model) => model.id === draft.model) ? draft.model : ''} onChange={(event) => { if (event.target.value) update(id, { model: event.target.value }); }}>
                   <option value="">选择模型，或在上方手动填写</option>

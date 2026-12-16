@@ -1,6 +1,5 @@
 """Exercise model settings through HTTP without opening local network sockets."""
 
-import json
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -53,7 +52,8 @@ def test_separate_model_ports_and_keys_work_through_real_http_adapters_and_stora
         assert client.put("/api/v1/model-settings", json=payload).status_code == 200
         assert client.post("/api/v1/index/rebuild").status_code == 200
         uploaded = client.post(
-            "/api/v1/documents", files={"file": ("evidence.txt", b"Retrieval uses indexed evidence.")},
+            "/api/v1/documents",
+            files={"file": ("evidence.txt", b"Retrieval uses indexed evidence.")},
         )
         assert uploaded.status_code == 201
         answer = client.post("/api/v1/query", json={"question": "How does retrieval work?"})

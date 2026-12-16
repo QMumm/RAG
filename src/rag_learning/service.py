@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import wraps
@@ -28,7 +29,7 @@ from .model_settings import (
     public_model_settings,
     save_model_settings,
 )
-from .models import Chunk, Document
+from .models import Chunk, Document, DocumentChunkPage
 from .observability import record_stage
 from .providers import (
     EmbeddingProvider,
@@ -41,6 +42,7 @@ from .providers import (
     validate_rerank_scores,
 )
 from .retrieval import BM25Retriever, apply_reranking, reciprocal_rank_fusion
+from .storage import VectorIndexError
 
 
 def _serialized(method):
@@ -69,8 +71,12 @@ class Repository(Protocol):
     def add_document(self, document: Document, chunks: list[Chunk]) -> None: ...
     def list_documents(self) -> list[Document]: ...
     def get_document(self, document_id: str) -> Document | None: ...
+    def existing_document_ids(self, document_ids: Sequence[str]) -> set[str]: ...
     def delete_document(self, document_id: str) -> list[Chunk]: ...
     def chunks_for_document(self, document_id: str) -> list[Chunk]: ...
+    def document_chunk_page(
+        self, document_id: str, page: int, page_size: int, query: str,
+    ) -> DocumentChunkPage | None: ...
     def all_chunks(self) -> list[Chunk]: ...
     def get_chunks(self, chunk_ids: list[str]) -> dict[str, Chunk]: ...
     def get_index_fingerprint(self) -> str | None: ...
@@ -159,6 +165,13 @@ class RAGService:
             self.index_dirty = True
         self.repository.set_index_dirty(dirty)
         self.index_dirty = dirty
+
+    @_serialized
+    def close(self) -> None:
+        """Release persistent vector resources owned by this service, when supported."""
+        close = getattr(self.vector_store, "close", None)
+        if callable(close):
+            close()
 
     @_serialized
     def model_settings(self) -> dict:
@@ -348,6 +361,54 @@ class RAGService:
         return self.repository.list_documents()
 
     @_serialized
+    def get_document_chunks(
+        self, document_id: str, *, page: int | None = None, page_size: int | None = None,
+        query: str | None = None,
+    ) -> dict[str, object] | None:
+        pagination = {}
+        if page is None and page_size is None and query is None:
+            document = self.repository.get_document(document_id)
+            if document is None:
+                return None
+            chunks = self.repository.chunks_for_document(document_id)
+            indexed_chunks = enumerate(chunks)
+            total_chars = sum(len(chunk.text) for chunk in chunks)
+        else:
+            page_size = page_size or 50
+            result = self.repository.document_chunk_page(
+                document_id, page or 1, page_size, (query or "").strip(),
+            )
+            if result is None:
+                return None
+            document = result.document
+            indexed_chunks = result.chunks
+            total_chars = result.total_chars
+            pagination = {
+                "page": result.page, "page_size": page_size, "matched_count": result.matched_count,
+                "min_chars": result.min_chars, "max_chars": result.max_chars,
+                "max_page": result.max_page,
+            }
+        return {
+            "document_id": document.document_id,
+            "filename": document.filename,
+            "size_bytes": document.size_bytes,
+            "chunk_count": document.chunk_count,
+            "total_chars": total_chars,
+            "created_at": document.created_at,
+            **pagination,
+            "chunks": [
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "index": index,
+                    "text": chunk.text,
+                    "page_number": chunk.page_number,
+                    "char_count": len(chunk.text),
+                }
+                for index, chunk in indexed_chunks
+            ],
+        }
+
+    @_serialized
     def delete_document(self, document_id: str) -> bool:
         document = self.repository.get_document(document_id)
         if document is None:
@@ -377,12 +438,18 @@ class RAGService:
                 source_path = Path(document.stored_path).resolve()
                 if not source_path.is_relative_to(upload_dir):
                     raise OSError("Source is outside the upload directory")
-                content = source_path.read_bytes()
+                with source_path.open("rb") as source:
+                    content = source.read(self.settings.max_upload_bytes + 1)
             except OSError as exc:
                 raise DocumentParseError(
                     "The original upload is unavailable. "
                     "Re-upload the document to refresh its text."
                 ) from exc
+            if len(content) > self.settings.max_upload_bytes:
+                raise DocumentParseError(
+                    "The original upload exceeds the configured size limit. "
+                    "Reduce its size or increase MAX_UPLOAD_BYTES before refreshing its text."
+                )
             with record_stage("parse"):
                 pages = parse_document(document.filename, content)
             with record_stage("chunking"):
@@ -440,18 +507,98 @@ class RAGService:
 
     @_serialized
     def health(self) -> dict[str, object]:
-        embedding_model = (
-            self.settings.openai_embedding_model
-            if self.settings.embedding_provider == "openai"
-            else self.settings.embedding_model
+        rerank_model = (
+            f"{self.settings.rerank_provider}:{self.settings.rerank_model}"
+            if self.settings.rerank_provider != "none"
+            else "none"
         )
         return {
             "status": "needs_rebuild" if self.index_mismatch or self.index_dirty else "ok",
             "documents": len(self.repository.list_documents()),
             "chunks": len(self.bm25.chunks),
             "indexed_vectors": self.vector_store.count(),
-            "embedding_model": f"{self.settings.embedding_provider}:{embedding_model}",
+            "embedding_model": (
+                f"{self.settings.embedding_provider}:{self.settings.effective_embedding_model}"
+            ),
+            "generation_model": (
+                f"{self.settings.generation_provider}:{self.settings.effective_generation_model}"
+            ),
+            "rerank_model": rerank_model,
         }
+
+    def _finalize_prepared_with_history(
+        self,
+        prepared: _PreparedQuery | dict[str, object],
+        *,
+        original_question: str,
+        retrieval_question: str,
+        turns: tuple,
+        generator: GenerationProvider,
+        started: float,
+        rewrite_ms: float,
+    ) -> _PreparedQuery | dict[str, object]:
+        debug = prepared.get("debug") if isinstance(prepared, dict) else prepared.debug
+        if debug is not None:
+            debug["query_context"] = {
+                "retrieval_question": retrieval_question, "history_turns": len(turns),
+            }
+            debug["timings_ms"]["query_rewrite"] = round(rewrite_ms, 2)
+            debug["timings_ms"]["total"] = round((perf_counter() - started) * 1000, 2)
+        if not isinstance(prepared, dict):
+            prepared = replace(
+                prepared,
+                question=conversation_answer_question(
+                    original_question, retrieval_question, turns,
+                ),
+                generator=generator,
+                started=started,
+            )
+        return prepared
+
+    def _prepare_history_rewrite(
+        self,
+        question: str,
+        *,
+        top_k: int | None,
+        include_debug: bool,
+        document_ids: list[str] | None,
+    ) -> tuple[dict[str, object] | None, str, list[str] | None, GenerationProvider | None]:
+        """Validate scope and check corpus emptiness before rewriting outside the lock."""
+        with self._lock:
+            question, document_ids, selected = self._query_scope(question, document_ids)
+            if not self.bm25.chunks or (selected is not None and not any(
+                chunk.document_id in selected for chunk in self.bm25.chunks
+            )):
+                empty = self._prepare_query(
+                    question, top_k=top_k, include_debug=include_debug,
+                    document_ids=document_ids,
+                )
+                return (
+                    empty if isinstance(empty, dict) else None,
+                    question, document_ids, None,
+                )
+            generator = self.generator
+        return None, question, document_ids, generator
+
+    def _run_history_rewrite(
+        self,
+        generator: GenerationProvider,
+        question: str,
+        turns: tuple,
+    ) -> tuple[str, float, float]:
+        started = perf_counter()
+        with record_stage("query_rewrite"):
+            retrieval_question = generator.rewrite_query(question, turns)
+            if (
+                not isinstance(retrieval_question, str) or not retrieval_question.strip()
+                or len(retrieval_question) > 4000
+            ):
+                raise ProviderError(
+                    "Query rewriting returned no usable question", category="invalid_response",
+                )
+            retrieval_question = retrieval_question.strip()
+        rewrite_ms = (perf_counter() - started) * 1000
+        return retrieval_question, started, rewrite_ms
 
     def query(
         self, question: str, *, top_k: int | None = None, include_debug: bool = False,
@@ -461,51 +608,32 @@ class RAGService:
         turns = normalize_history(history)
         retrieval_question = question
         generator = None
-        started = None
+        started = 0.0
         rewrite_ms = 0.0
         if turns:
-            # Resolve references outside the index lock. Both model calls belong
-            # to this request, even if workbench settings change in the meantime.
-            with self._lock:
-                question, document_ids, selected = self._query_scope(question, document_ids)
-                if not self.bm25.chunks or (selected is not None and not any(
-                    chunk.document_id in selected for chunk in self.bm25.chunks
-                )):
-                    return self._prepare_query(
-                        question, top_k=top_k, include_debug=include_debug,
-                        document_ids=document_ids,
-                    )
-                generator = self.generator
-            started = perf_counter()
-            with record_stage("query_rewrite"):
-                retrieval_question = generator.rewrite_query(question, turns)
-                if (
-                    not isinstance(retrieval_question, str) or not retrieval_question.strip()
-                    or len(retrieval_question) > 4000
-                ):
-                    raise ProviderError(
-                        "Query rewriting returned no usable question", category="invalid_response",
-                    )
-                retrieval_question = retrieval_question.strip()
-            rewrite_ms = (perf_counter() - started) * 1000
+            empty, question, document_ids, generator = self._prepare_history_rewrite(
+                question, top_k=top_k, include_debug=include_debug, document_ids=document_ids,
+            )
+            if empty is not None:
+                return empty
+            assert generator is not None
+            retrieval_question, started, rewrite_ms = self._run_history_rewrite(
+                generator, question, turns,
+            )
         prepared = self._prepare_query(
             retrieval_question, top_k=top_k, include_debug=include_debug,
             document_ids=document_ids,
         )
-        if turns:
-            debug = prepared.get("debug") if isinstance(prepared, dict) else prepared.debug
-            if debug is not None:
-                debug["query_context"] = {
-                    "retrieval_question": retrieval_question, "history_turns": len(turns),
-                }
-                debug["timings_ms"]["query_rewrite"] = round(rewrite_ms, 2)
-                debug["timings_ms"]["total"] = round((perf_counter() - started) * 1000, 2)
-            if not isinstance(prepared, dict):
-                prepared = replace(
-                    prepared, question=conversation_answer_question(
-                        question, retrieval_question, turns,
-                    ), generator=generator, started=started,
-                )
+        if turns and generator is not None:
+            prepared = self._finalize_prepared_with_history(
+                prepared,
+                original_question=question,
+                retrieval_question=retrieval_question,
+                turns=turns,
+                generator=generator,
+                started=started,
+                rewrite_ms=rewrite_ms,
+            )
         if isinstance(prepared, dict):
             return prepared
         # Generation only consumes this request's captured evidence/provider. A slow
@@ -527,6 +655,120 @@ class RAGService:
                 (perf_counter() - prepared.started) * 1000, 2,
             )
         return {"answer": answer, "sources": prepared.sources, "debug": prepared.debug}
+
+    def query_stream(
+        self, question: str, *, top_k: int | None = None, include_debug: bool = False,
+        document_ids: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> Iterator[dict[str, object]]:
+        """Stream retrieval stages, retrieved evidence, answer deltas, and final result."""
+        turns = normalize_history(history)
+        retrieval_question = question
+        generator = None
+        started = 0.0
+        rewrite_ms = 0.0
+        if turns:
+            empty, question, document_ids, generator = self._prepare_history_rewrite(
+                question, top_k=top_k, include_debug=include_debug, document_ids=document_ids,
+            )
+            if empty is not None:
+                yield {"type": "done", **empty}
+                return
+            assert generator is not None
+            yield {"type": "stage", "stage": "rewriting"}
+            retrieval_question, started, rewrite_ms = self._run_history_rewrite(
+                generator, question, turns,
+            )
+
+        yield {"type": "stage", "stage": "retrieving"}
+        prepared = self._prepare_query(
+            retrieval_question, top_k=top_k, include_debug=include_debug,
+            document_ids=document_ids,
+        )
+        if turns and generator is not None:
+            prepared = self._finalize_prepared_with_history(
+                prepared,
+                original_question=question,
+                retrieval_question=retrieval_question,
+                turns=turns,
+                generator=generator,
+                started=started,
+                rewrite_ms=rewrite_ms,
+            )
+        if isinstance(prepared, dict):
+            yield {"type": "done", **prepared}
+            return
+
+        yield {
+            "type": "evidence",
+            "sources": prepared.sources,
+            "debug": prepared.debug,
+        }
+        yield {"type": "stage", "stage": "generating"}
+
+        stage_started = perf_counter()
+        chunks: list[str] = []
+        suppress_deltas = False
+        pending_delta = ""
+        control_prefix = "<decision"
+        with record_stage("generation"):
+            stream_fn = getattr(prepared.generator, "generate_stream", None)
+            if callable(stream_fn):
+                upstream = stream_fn(prepared.question, prepared.context)
+                try:
+                    for delta in upstream:
+                        if not isinstance(delta, str) or not delta:
+                            continue
+                        chunks.append(delta)
+                        if suppress_deltas:
+                            continue
+                        pending_delta += delta
+                        # Keep a possible control prefix until the next delta resolves it.
+                        # Once a control starts, final cleanup handles the remaining answer.
+                        opening = re.search(control_prefix, pending_delta, re.IGNORECASE)
+                        if opening:
+                            visible_delta = pending_delta[:opening.start()]
+                            pending_delta = ""
+                            suppress_deltas = True
+                        else:
+                            keep = next((
+                                size for size in range(len(control_prefix) - 1, 0, -1)
+                                if pending_delta[-size:].lower() == control_prefix[:size]
+                            ), 0)
+                            boundary = len(pending_delta) - keep
+                            visible_delta, pending_delta = (
+                                pending_delta[:boundary], pending_delta[boundary:],
+                            )
+                        if visible_delta:
+                            yield {"type": "delta", "text": visible_delta}
+                finally:
+                    close = getattr(upstream, "close", None)
+                    if callable(close):
+                        close()
+                if pending_delta:
+                    yield {"type": "delta", "text": pending_delta}
+                raw_answer = "".join(chunks)
+            else:
+                raw_answer = prepared.generator.generate(prepared.question, prepared.context)
+            try:
+                answer = clean_answer(raw_answer)
+            except ValueError as exc:
+                raise ProviderError(
+                    "Generation response contains no usable answer", category="invalid_response",
+                ) from exc
+        if prepared.debug is not None:
+            prepared.debug["timings_ms"]["generation"] = round(
+                (perf_counter() - stage_started) * 1000, 2,
+            )
+            prepared.debug["timings_ms"]["total"] = round(
+                (perf_counter() - prepared.started) * 1000, 2,
+            )
+        yield {
+            "type": "done",
+            "answer": answer,
+            "sources": prepared.sources,
+            "debug": prepared.debug,
+        }
 
     def _query_scope(
         self, question: str, document_ids: list[str] | None,
@@ -555,7 +797,7 @@ class RAGService:
                 raise DocumentScopeError("Document identifiers must contain 1 to 128 characters")
             selected_ids = list(dict.fromkeys(value.strip() for value in document_ids))
             selected = set(selected_ids)
-            if any(self.repository.get_document(value) is None for value in selected_ids):
+            if not selected.issubset(self.repository.existing_document_ids(selected_ids)):
                 raise DocumentScopeNotFoundError("One or more selected documents no longer exist")
         return question, selected_ids, selected
 
@@ -608,11 +850,18 @@ class RAGService:
                     "Embedding provider did not return exactly one query vector"
                 )
         with record_stage("vector_search"):
-            vector_results = (
-                self.vector_store.query(query_vectors[0], candidates, document_ids=selected_ids)
-                if selected_ids is not None
-                else self.vector_store.query(query_vectors[0], candidates)
-            )
+            try:
+                vector_results = (
+                    self.vector_store.query(query_vectors[0], candidates, document_ids=selected_ids)
+                    if selected_ids is not None
+                    else self.vector_store.query(query_vectors[0], candidates)
+                )
+            except VectorIndexError as exc:
+                self._set_index_dirty(True)
+                raise IndexMismatchError(
+                    "The vector index could not be queried. "
+                    "Rebuild the index with POST /api/v1/index/rebuild."
+                ) from exc
         timings["vector"] = (perf_counter() - stage_started) * 1000
         stage_started = perf_counter()
         ids = [chunk.chunk_id for chunk, _ in bm25_results] + [
@@ -725,9 +974,15 @@ class RAGService:
             return None
 
         def candidate(
-            chunk: Chunk, rank: int, score: float | None, score_label: str,
+            chunk: Chunk,
+            rank: int,
+            score: float | None,
+            score_label: str,
+            *,
+            include_provenance: bool = False,
+            rrf_rank: int | None = None,
         ) -> dict[str, object]:
-            return {
+            item: dict[str, object] = {
                 "rank": rank,
                 "chunk_id": chunk.chunk_id,
                 "filename": chunk.source,
@@ -736,6 +991,12 @@ class RAGService:
                 "score": score,
                 "score_label": score_label,
             }
+            if include_provenance:
+                item["bm25_rank"] = chunk.bm25_rank
+                item["vector_rank"] = chunk.vector_rank
+            if rrf_rank is not None:
+                item["rrf_rank"] = rrf_rank
+            return item
 
         bm25 = [
             candidate(chunk, rank, float(score), "BM25")
@@ -749,12 +1010,20 @@ class RAGService:
             for rank, (chunk_id, distance) in enumerate(vector_results, start=1)
             if chunk_id in chunks_by_id
         ]
+        rrf_ranks = {chunk.chunk_id: rank for rank, chunk in enumerate(fused, start=1)}
         rrf = [
-            candidate(chunk, rank, float(chunk.rank_score or 0.0), "RRF")
+            candidate(
+                chunk, rank, float(chunk.rank_score or 0.0), "RRF",
+                include_provenance=True,
+            )
             for rank, chunk in enumerate(fused, start=1)
         ]
         rerank = [
-            candidate(chunk, rank, float(chunk.rerank_score or 0.0), "reranker")
+            candidate(
+                chunk, rank, float(chunk.rerank_score or 0.0), "reranker",
+                include_provenance=True,
+                rrf_rank=rrf_ranks.get(chunk.chunk_id),
+            )
             for rank, chunk in enumerate(reranked, start=1)
         ] if rerank_enabled else []
         timings = {

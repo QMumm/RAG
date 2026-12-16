@@ -32,7 +32,10 @@ class FakeVectorStore:
         self.items: dict[str, tuple[Chunk, list[float]]] = {}
 
     def upsert(self, chunks, embeddings):
-        self.items.update({chunk.chunk_id: (chunk, vector) for chunk, vector in zip(chunks, embeddings, strict=True)})
+        self.items.update({
+            chunk.chunk_id: (chunk, vector)
+            for chunk, vector in zip(chunks, embeddings, strict=True)
+        })
 
     def query(self, embedding, limit, *, document_ids=None):
         def cosine(vector):
@@ -67,12 +70,16 @@ class FakeVectorStore:
 
 
 def make_service(tmp_path):
-    settings = Settings(data_dir=tmp_path, chunk_size=250, chunk_overlap=30, retrieval_candidates=10)
+    settings = Settings(
+        data_dir=tmp_path, chunk_size=250, chunk_overlap=30, retrieval_candidates=10,
+    )
     settings.validate()
     repository = SQLiteRepository(settings.sqlite_path)
     vector_store = FakeVectorStore()
     embedder = FakeEmbedder()
-    service = RAGService(settings, repository, vector_store, embedder, FakeGenerator(), FakeReranker())
+    service = RAGService(
+        settings, repository, vector_store, embedder, FakeGenerator(), FakeReranker(),
+    )
     return service, repository, vector_store
 
 
@@ -117,7 +124,9 @@ def test_failed_vector_indexing_rolls_back_database_and_upload(tmp_path):
 def test_embedding_change_requires_rebuild(tmp_path):
     service, repository, vector_store = make_service(tmp_path)
     document = service.ingest("lesson.txt", b"A short lesson about retrieval.")
-    service.embedder = type("ChangedEmbedder", (), {"fingerprint": "fake:changed", "embed": FakeEmbedder.embed})()
+    service.embedder = type(
+        "ChangedEmbedder", (), {"fingerprint": "fake:changed", "embed": FakeEmbedder.embed},
+    )()
     service.index_mismatch = True
 
     with pytest.raises(RuntimeError, match="Rebuild the index"):
@@ -312,11 +321,9 @@ def test_query_debug_contains_ranked_retrieval_stages(tmp_path):
     for stage_name in ("bm25", "vector", "rrf"):
         candidates = debug["stages"][stage_name]
         assert candidates
-        assert [candidate["rank"] for candidate in candidates] == list(range(1, len(candidates) + 1))
-        assert all(
-            {"chunk_id", "filename", "page_number", "text", "score", "score_label"} <= candidate.keys()
-            for candidate in candidates
-        )
+        assert [c["rank"] for c in candidates] == list(range(1, len(candidates) + 1))
+        required_keys = {"chunk_id", "filename", "page_number", "text", "score", "score_label"}
+        assert all(required_keys <= candidate.keys() for candidate in candidates)
         assert all(candidate["filename"] == "lesson.md" for candidate in candidates)
 
 

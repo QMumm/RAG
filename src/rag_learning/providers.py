@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from numbers import Real
 from typing import Protocol
 
@@ -68,6 +68,21 @@ _RESPONSE_ERRORS = (
 
 def _auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+def _sse_data(lines: Iterator[str]) -> Iterator[str]:
+    """Read complete SSE events; a single JSON payload may span multiple data lines."""
+    data: list[str] = []
+    for line in lines:
+        if line == "":
+            if data:
+                yield "\n".join(data)
+                data = []
+            continue
+        field, _, value = line.partition(":")
+        if field == "data":
+            data.append(value.removeprefix(" "))
+    # An event without its terminating blank line is incomplete, even at EOF.
 
 
 def _http_failure_code(response: httpx.Response, category: str) -> str:
@@ -251,8 +266,16 @@ class _GenerationTasks:
     def _complete(self, system: str, user: str) -> str:
         raise NotImplementedError
 
+    def _complete_stream(self, system: str, user: str) -> Iterator[str]:
+        yield self._complete(system, user)
+
     def generate(self, question: str, context: str) -> str:
         return self._complete(ANSWER_INSTRUCTIONS, answer_user_content(question, context))
+
+    def generate_stream(self, question: str, context: str) -> Iterator[str]:
+        yield from self._complete_stream(
+            ANSWER_INSTRUCTIONS, answer_user_content(question, context),
+        )
 
     def rewrite_query(self, question: str, history: Sequence[ConversationTurn]) -> str:
         raw = self._complete(REWRITE_INSTRUCTIONS, rewrite_user_content(question, history))
@@ -298,6 +321,53 @@ class OllamaGenerator(_GenerationTasks):
         except _RESPONSE_ERRORS as exc:
             raise _provider_failure(f"Ollama generation failed ({self.model})", exc) from exc
 
+    def _complete_stream(self, system: str, user: str) -> Iterator[str]:
+        try:
+            with httpx.stream(
+                "POST",
+                f"{self.base_url}/api/chat",
+                headers=_auth_headers(self.api_key),
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    "stream": True,
+                },
+                timeout=180,
+            ) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    response.raise_for_status()
+                saw_text = False
+                completed = False
+                for line in response.iter_lines():
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Ollama stream chunk must be a JSON object")
+                    if payload.get("error") is not None:
+                        raise ValueError("Ollama generation did not complete")
+                    message = payload.get("message")
+                    if isinstance(message, dict):
+                        delta = message.get("content")
+                        if isinstance(delta, str) and delta:
+                            if delta.strip():
+                                saw_text = True
+                            yield delta
+                    if payload.get("done") is True:
+                        if "done_reason" in payload and payload["done_reason"] != "stop":
+                            raise ValueError("Ollama generation did not complete")
+                        completed = True
+                        break
+                if not saw_text or not completed:
+                    raise ValueError("Ollama generation did not complete")
+        except _RESPONSE_ERRORS as exc:
+            raise _provider_failure(f"Ollama generation failed ({self.model})", exc) from exc
+
 
 class OpenAIGenerator(_GenerationTasks):
     def __init__(self, base_url: str, api_key: str, model: str):
@@ -323,6 +393,56 @@ class OpenAIGenerator(_GenerationTasks):
             if "finish_reason" in choice and choice["finish_reason"] != "stop":
                 raise ValueError("Chat completion did not finish with a text answer")
             return _generation_text(choice["message"]["content"])
+        except _RESPONSE_ERRORS as exc:
+            raise _provider_failure(f"Generation API failed ({self.model})", exc) from exc
+
+    def _complete_stream(self, system: str, user: str) -> Iterator[str]:
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        try:
+            with httpx.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers=_auth_headers(self.api_key),
+                json={
+                    "model": self.model, "messages": messages,
+                    "temperature": 0.1, "stream": True,
+                },
+                timeout=180,
+            ) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    response.raise_for_status()
+                saw_text = False
+                completed = False
+                saw_done = False
+                for data in _sse_data(response.iter_lines()):
+                    if data == "[DONE]":
+                        saw_done = True
+                        break
+                    payload = json.loads(data)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Chat stream chunk must be a JSON object")
+                    if payload.get("error") is not None:
+                        raise ValueError("Chat completion did not finish with a text answer")
+                    choices = payload.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason is not None and finish_reason != "stop":
+                        raise ValueError("Chat completion did not finish with a text answer")
+                    if finish_reason == "stop":
+                        completed = True
+                    delta = (choice.get("delta") or {}).get("content")
+                    if isinstance(delta, str) and delta:
+                        if delta.strip():
+                            saw_text = True
+                        yield delta
+                if not saw_text or not completed or not saw_done:
+                    raise ValueError("Chat completion did not finish with a text answer")
         except _RESPONSE_ERRORS as exc:
             raise _provider_failure(f"Generation API failed ({self.model})", exc) from exc
 

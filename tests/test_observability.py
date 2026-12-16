@@ -1,5 +1,6 @@
 """Check correlation scopes and the exact JSON emitted by the application logger."""
 
+import io
 import json
 import logging
 import sys
@@ -89,13 +90,21 @@ def test_configuring_logger_more_than_once_does_not_duplicate_json_handlers():
 ])
 def test_parser_error_does_not_echo_underlying_exception(filename, target, monkeypatch):
     original = ValueError("private document excerpt and local path")
+    content = b"private document bytes"
+    if filename.endswith(".docx"):
+        from docx import Document
+
+        output = io.BytesIO()
+        Document().save(output)
+        # Pass the archive preflight so this exercises the parser's own failure.
+        content = output.getvalue()
 
     def fail(*args):
         raise original
 
     monkeypatch.setattr(target, fail)
     with pytest.raises(DocumentParseError) as error:
-        parse_document(filename, b"private document bytes")
+        parse_document(filename, content)
     assert "private" not in str(error.value)
     assert error.value.__cause__ is original
 

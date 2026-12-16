@@ -1,18 +1,20 @@
 """Public model configuration and index lifecycle, without external models."""
 
-from dataclasses import replace
 import json
 import traceback
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from test_service import FakeEmbedder, FakeGenerator, FakeReranker, make_service
 
 from rag_learning.api import create_app
 from rag_learning.model_settings import (
-    ModelSettingsRequest, ModelSettingsSaveError, load_model_settings, settings_path,
+    ModelSettingsSaveError,
+    load_model_settings,
+    settings_path,
 )
 from rag_learning.providers import ProviderError
-from test_service import FakeEmbedder, FakeGenerator, FakeReranker, make_service
 
 
 def editable_settings(client):
@@ -184,7 +186,9 @@ def test_connection_probe_uses_only_target_without_saving_or_mutating(model_serv
         )
         # Changes to an unselected route must not interfere with this test.
         payload["embedding"]["provider"] = "unsupported"
-        result = client.post("/api/v1/model-settings/test", json={**payload, "target": "generation"})
+        result = client.post(
+            "/api/v1/model-settings/test", json={**payload, "target": "generation"},
+        )
         assert result.status_code == 200
         assert result.json()["target"] == "generation"
         assert result.json()["duration_ms"] >= 0
@@ -203,7 +207,9 @@ def test_provider_error_in_test_is_redacted_and_preserves_settings(model_service
     monkeypatch.setattr("rag_learning.service.create_generator", lambda _: BrokenGenerator())
     with TestClient(create_app(service)) as client:
         payload = editable_settings(client)
-        result = client.post("/api/v1/model-settings/test", json={**payload, "target": "generation"})
+        result = client.post(
+            "/api/v1/model-settings/test", json={**payload, "target": "generation"},
+        )
         assert result.status_code == 502
         assert result.json()["code"] == "PROVIDER_UNAVAILABLE"
         assert result.json()["request_id"]
@@ -257,7 +263,9 @@ def test_failed_save_keeps_saved_snapshot_and_active_providers(model_service, mo
 
 def test_invalid_saved_credentials_are_not_exposed(model_service):
     service, _, _ = model_service
-    settings_path(service.settings).write_text(json.dumps({"secret": "test-secret"}), encoding="utf-8")
+    settings_path(service.settings).write_text(
+        json.dumps({"secret": "test-secret"}), encoding="utf-8",
+    )
     with pytest.raises(ModelSettingsSaveError) as result:
         load_model_settings(service.settings)
     assert "test-secret" not in str(result.value)

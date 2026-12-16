@@ -2,10 +2,10 @@ from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from test_service import make_service
 
 from rag_learning.api import create_app
 from rag_learning.providers import ProviderError
-from test_service import make_service
 
 
 def test_document_and_query_api(tmp_path):
@@ -20,7 +20,9 @@ def test_document_and_query_api(tmp_path):
         document_id = uploaded.json()["document_id"]
         assert client.get("/api/v1/documents").json()[0]["document_id"] == document_id
 
-        response = client.post("/api/v1/query", json={"question": "RAG 是什么？", "include_debug": True})
+        response = client.post(
+            "/api/v1/query", json={"question": "RAG 是什么？", "include_debug": True},
+        )
         assert response.status_code == 200
         assert response.json()["sources"][0]["filename"] == "lesson.txt"
         assert response.json()["debug"]["rerank_enabled"] is False

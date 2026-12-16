@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Sequence
 from heapq import nsmallest
@@ -34,13 +35,16 @@ class BM25Retriever:
         self.chunks: list[Chunk] = []
         self._tokens: list[list[str]] = []
         self._postings: dict[str, list[int]] = {}
+        self._document_indices: dict[str, list[int]] = {}
         self._index = None
 
     def rebuild(self, chunks: Sequence[Chunk]) -> None:
         self.chunks = list(chunks)
         self._tokens = [tokenize(chunk.text) for chunk in self.chunks]
         self._postings = {}
+        self._document_indices = {}
         for index, tokens in enumerate(self._tokens):
+            self._document_indices.setdefault(self.chunks[index].document_id, []).append(index)
             for term in set(tokens):
                 self._postings.setdefault(term, []).append(index)
         if not self.chunks or not any(self._tokens):
@@ -62,18 +66,62 @@ class BM25Retriever:
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
+        scope_ids = set(document_ids) if document_ids is not None else None
         matching_indices: set[int] = set()
+        scope_size = (
+            sum(len(self._document_indices.get(document_id, ())) for document_id in scope_ids)
+            if scope_ids is not None else 0
+        )
+        if document_ids is not None and not scope_size:
+            return []
+        scoped_indices: list[int] | None = None
+        filter_scope = False
         for term in set(query_tokens):
-            matching_indices.update(self._postings.get(term, ()))
-        if document_ids is not None:
+            postings = self._postings.get(term, ())
+            if scope_ids is None or scope_size == len(self.chunks):
+                matching_indices.update(postings)
+            elif scope_size * len(postings).bit_length() < len(postings):
+                # Common terms can hit almost the entire corpus. Probe the sorted
+                # postings from a small document selection instead of reading them all.
+                if scoped_indices is None:
+                    scoped_indices = [
+                        index for document_id in scope_ids
+                        for index in self._document_indices.get(document_id, ())
+                    ]
+                for index in scoped_indices:
+                    position = bisect_left(postings, index)
+                    if position < len(postings) and postings[position] == index:
+                        matching_indices.add(index)
+            else:
+                # Rare terms already have short postings; avoid expanding a large scope.
+                matching_indices.update(postings)
+                filter_scope = True
+        if filter_scope:
             matching_indices = {
                 index for index in matching_indices
-                if self.chunks[index].document_id in document_ids
+                if self.chunks[index].document_id in scope_ids
             }
         if not matching_indices:
             return []
         # Keep corpus-wide BM25 scores, including zero and negative matches.
-        # Postings avoid rescanning every chunk's text; the heap bounds top-k work.
+        # Batch scoring avoids scanning unrelated term-frequency rows for sparse
+        # queries. Dense queries use the vectorized full-corpus path to avoid
+        # allocating another candidate/score mapping for most of the corpus.
+        batch_scores = getattr(self._index, "get_batch_scores", None)
+        if callable(batch_scores) and len(matching_indices) * 2 < len(self.chunks):
+            candidate_indices = list(matching_indices)
+            scores = batch_scores(query_tokens, candidate_indices)
+            if len(scores) != len(candidate_indices):
+                raise ValueError("BM25 scores must match candidate count")
+            ranked_positions = nsmallest(
+                limit, range(len(candidate_indices)),
+                key=lambda position: (-float(scores[position]), candidate_indices[position]),
+            )
+            return [
+                (self.chunks[candidate_indices[position]], float(scores[position]))
+                for position in ranked_positions
+            ]
+        # Keep support for lightweight adapters that only expose get_scores.
         scores = self._index.get_scores(query_tokens)
         ranked = nsmallest(
             limit, matching_indices, key=lambda index: (-float(scores[index]), index),
@@ -99,8 +147,12 @@ class _SimpleBM25:
         }
 
     def get_scores(self, query_tokens: list[str]) -> list[float]:
-        scores = [0.0] * len(self.corpus)
-        for index, frequencies in enumerate(self.term_frequencies):
+        return self.get_batch_scores(query_tokens, range(len(self.corpus)))
+
+    def get_batch_scores(self, query_tokens: list[str], doc_ids: Sequence[int]) -> list[float]:
+        scores = [0.0] * len(doc_ids)
+        for output_index, index in enumerate(doc_ids):
+            frequencies = self.term_frequencies[index]
             length_norm = (
                 self.k1 * (1 - self.b + self.b * self.lengths[index] / self.average_length)
                 if self.average_length else 0
@@ -108,7 +160,7 @@ class _SimpleBM25:
             for term in query_tokens:
                 frequency = frequencies.get(term, 0)
                 if frequency:
-                    scores[index] += (
+                    scores[output_index] += (
                         self.idf[term] * frequency * (self.k1 + 1) / (frequency + length_norm)
                     )
         return scores

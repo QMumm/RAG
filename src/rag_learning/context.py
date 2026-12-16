@@ -59,27 +59,53 @@ def _render(chunks: Sequence[Chunk]) -> str:
     return "\n\n".join(sections)
 
 
-def _neighbors(chunks: Sequence[Chunk], position: int):
+def _neighbors(chunks: Sequence[Chunk], position: int, blocked: set[str] | None = None):
     """Prefer the current PDF page, then one immediately adjacent page block."""
+    blocked = blocked if blocked is not None else set()
     page = chunks[position].page_number
     if page is None:
-        for index in (position - 1, position + 1):
-            if 0 <= index < len(chunks) and chunks[index].page_number is None:
-                yield index
+        for index, direction in ((position - 1, "left"), (position + 1, "right")):
+            if direction in blocked or not 0 <= index < len(chunks):
+                continue
+            if chunks[index].page_number is None:
+                yield index, direction
         return
-    start = end = position
-    while start and chunks[start - 1].page_number == page:
-        start -= 1
-    while end + 1 < len(chunks) and chunks[end + 1].page_number == page:
-        end += 1
-    for distance in range(1, max(position - start, end - position) + 1):
-        for index in (position - distance, position + distance):
-            if start <= index <= end:
-                yield index
-    if start and chunks[start - 1].page_number == page - 1:
-        yield start - 1
-    if end + 1 < len(chunks) and chunks[end + 1].page_number == page + 1:
-        yield end + 1
+
+    cursors = {"left": position - 1, "right": position + 1}
+    active = {direction for direction in cursors if direction not in blocked}
+    adjacent_page: dict[str, int] = {}
+
+    # Advance both sides in distance order without first walking to the ends
+    # of a potentially very large PDF page. A neighboring page is held until
+    # every same-page candidate has had its turn.
+    while active:
+        progressed = False
+        for direction in ("left", "right"):
+            if direction not in active or direction in blocked:
+                active.discard(direction)
+                continue
+            index = cursors[direction]
+            if not 0 <= index < len(chunks):
+                active.remove(direction)
+                continue
+            candidate_page = chunks[index].page_number
+            if candidate_page == page:
+                cursors[direction] += -1 if direction == "left" else 1
+                progressed = True
+                yield index, direction
+                continue
+            is_adjacent_page = (
+                candidate_page == page - 1 if direction == "left" else candidate_page == page + 1
+            )
+            if is_adjacent_page:
+                adjacent_page[direction] = index
+            active.remove(direction)
+        if not progressed and not active:
+            break
+
+    for direction in ("left", "right"):
+        if direction not in blocked and direction in adjacent_page:
+            yield adjacent_page[direction], direction
 
 
 def build_context_windows(
@@ -98,16 +124,6 @@ def build_context_windows(
     """
     if max_chars <= 0 or window_chars <= 0:
         raise ValueError("Context character budgets must be positive")
-    documents: dict[str, list[Chunk]] = defaultdict(list)
-    positions: dict[tuple[str, str], int] = {}
-    for chunk in all_chunks:
-        if document_ids is not None and chunk.document_id not in document_ids:
-            continue
-        key = (chunk.document_id, chunk.chunk_id)
-        if key not in positions:
-            positions[key] = len(documents[chunk.document_id])
-            documents[chunk.document_id].append(chunk)
-
     # Admit anchors in rank order before spending any space on neighbors.
     anchors: list[Chunk] = []
     costs: dict[str, int] = {}
@@ -123,6 +139,22 @@ def build_context_windows(
             costs[anchor.chunk_id] = cost
             reserved += cost
 
+    if not anchors:
+        return []
+
+    # Only admitted anchors can produce windows. Avoid allocating adjacency
+    # entries for the rest of the corpus, including over-budget anchor documents.
+    context_documents = {anchor.document_id for anchor in anchors}
+    documents: dict[str, list[Chunk]] = defaultdict(list)
+    positions: dict[tuple[str, str], int] = {}
+    for chunk in all_chunks:
+        if chunk.document_id not in context_documents:
+            continue
+        key = (chunk.document_id, chunk.chunk_id)
+        if key not in positions:
+            positions[key] = len(documents[chunk.document_id])
+            documents[chunk.document_id].append(chunk)
+
     windows: list[ContextWindow] = []
     covered: set[str] = set()
     used = 0
@@ -137,12 +169,16 @@ def build_context_windows(
         position = positions.get((anchor.document_id, anchor.chunk_id))
         if position is not None and document[position].page_number == anchor.page_number:
             left = right = position
-            for index in _neighbors(document, position):
+            blocked: set[str] = set()
+            for index, direction in _neighbors(document, position, blocked):
                 # A skipped or already emitted block must not create a false join.
-                if index not in (left - 1, right + 1):
+                adjacent = left - 1 if direction == "left" else right + 1
+                if index != adjacent:
+                    blocked.add(direction)
                     continue
                 neighbor = document[index]
                 if neighbor.chunk_id in covered:
+                    blocked.add(direction)
                     continue
                 trial_parts = [neighbor, *parts] if index < left else [*parts, neighbor]
                 trial_text = _render(trial_parts)
@@ -155,6 +191,8 @@ def build_context_windows(
                     selected.add(neighbor.chunk_id)
                     reserved -= recovered_reservation
                     left, right = min(left, index), max(right, index)
+                else:
+                    blocked.add(direction)
         covered.update(selected)
         used += len(text)
         windows.append(ContextWindow(

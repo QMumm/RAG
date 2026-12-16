@@ -1,9 +1,79 @@
-.copy-control { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
-.copy-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #758078; cursor: pointer; }
-.copy-button:hover:not(:disabled) { color: #314f3a; background: #eaf0e6; }
-.copy-button:focus-visible { outline: 2px solid #729a76; outline-offset: 2px; }
-.copy-button:disabled { opacity: .55; cursor: default; }
-.copy-feedback { color: #52745a; font-size: 11px; line-height: 1.6; }
-.copy-control.is-failed { flex-basis: 100%; align-items: flex-start; }
-.copy-fallback { display: grid; flex: 1; min-width: 0; gap: 6px; }
-.copy-fallback textarea { width: 100%; min-width: 0; max-height: 180px; padding: 8px; border: 1px solid #d6dfd1; border-radius: 6px; background: #fbfcf9; color: #3f5144; font-size: 12px; line-height: 1.7; resize: vertical; }
+/* Copy controls and manual fallback — token-driven light & dark support. */
+
+.copy-control {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.copy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--text-tertiary, #5d6e63);
+  cursor: pointer;
+  transition: background var(--ease, 160ms ease), color var(--ease, 160ms ease), transform 120ms ease;
+}
+
+.copy-button:hover:not(:disabled) {
+  color: var(--accent, #2c6244);
+  background: var(--accent-soft, #e9f2ec);
+}
+
+.copy-button:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.copy-button:focus-visible {
+  outline: 2px solid var(--accent, #2c6244);
+  outline-offset: 2px;
+}
+
+.copy-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.copy-feedback {
+  color: var(--accent, #2c6244);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.copy-control.is-failed {
+  flex-basis: 100%;
+  align-items: flex-start;
+}
+
+.copy-fallback {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+
+.copy-fallback textarea {
+  width: 100%;
+  min-width: 0;
+  max-height: 180px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default, #d5ded2);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-subtle, #f7f9f5);
+  color: var(--text-primary, #18231c);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.65;
+  resize: vertical;
+}

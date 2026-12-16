@@ -1,4 +1,6 @@
 import type { ConversationTurn } from './conversationHistory';
+import { parseDocumentChunks } from './documentChunksResponse';
+import { parseQueryEvidence, parseQueryResult } from './queryResponse';
 
 export type DocumentRecord = {
   document_id: string;
@@ -14,7 +16,38 @@ export type Health = {
   chunks: number;
   indexed_vectors: number;
   embedding_model: string;
+  generation_model?: string;
+  rerank_model?: string;
 };
+
+export type StoredChunk = {
+  chunk_id: string;
+  index: number;
+  text: string;
+  page_number: number | null;
+  char_count: number;
+};
+
+export type DocumentChunksResponse = {
+  document_id: string;
+  filename: string;
+  size_bytes: number;
+  chunk_count: number;
+  total_chars: number;
+  created_at: string;
+  chunks: StoredChunk[];
+};
+
+export type DocumentChunkPage = DocumentChunksResponse & {
+  page: number;
+  page_size: number;
+  matched_count: number;
+  min_chars: number | null;
+  max_chars: number | null;
+  max_page: number | null;
+};
+
+export const chunksPerPage = 50;
 
 export type ModelTarget = 'generation' | 'embedding' | 'rerank';
 export type ModelEndpoint = {
@@ -41,6 +74,9 @@ export type StageCandidate = {
   text: string;
   score: number | null;
   score_label?: string;
+  bm25_rank?: number | null;
+  vector_rank?: number | null;
+  rrf_rank?: number | null;
 };
 
 export type RetrievalDebug = {
@@ -53,6 +89,7 @@ export type RetrievalDebug = {
   };
   rerank_enabled: boolean;
   timings_ms: {
+    query_rewrite?: number;
     bm25: number;
     vector: number;
     rrf: number;
@@ -94,6 +131,19 @@ export type QueryResult = {
   debug?: RetrievalDebug | null;
 };
 
+export type QueryStreamStage = 'rewriting' | 'retrieving' | 'generating';
+export type QueryStreamHandlers = {
+  onStage?: (stage: QueryStreamStage) => void;
+  onEvidence?: (sources: Citation[], debug: RetrievalDebug | null) => void;
+  onDelta?: (delta: string) => void;
+};
+
+const queryStreamHandlers = new WeakMap<AbortSignal, QueryStreamHandlers>();
+
+export function registerQueryStream(signal: AbortSignal, handlers: QueryStreamHandlers): void {
+  queryStreamHandlers.set(signal, handlers);
+}
+
 const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
 const errorMessages: Record<string, string> = {
@@ -124,6 +174,17 @@ export class ApiError extends Error {
   }
 }
 
+function validateQueryPayload<T>(payload: unknown, parse: (value: unknown) => T, response: Response): T {
+  try {
+    return parse(payload);
+  } catch {
+    throw new ApiError(
+      '服务返回的数据无法读取。请稍后重试。', 'HTTP_ERROR', response.status,
+      response.headers.get('X-Request-ID') ?? undefined,
+    );
+  }
+}
+
 function legacyDetail(detail: unknown, fallback: string): string {
   if (typeof detail === 'string' && detail.trim()) return detail;
   if (Array.isArray(detail)) {
@@ -135,7 +196,7 @@ function legacyDetail(detail: unknown, fallback: string): string {
   return fallback;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, parse?: (value: unknown) => T): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${apiBase}${path}`, init);
@@ -163,11 +224,170 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const message = isConnectionDiagnostic ? detail : typeof errorMessages[code] === 'string' ? errorMessages[code] : detail;
     throw new ApiError(message, code, response.status, requestId);
   }
-  if (response.status === 204) return undefined as T;
+  if (response.status === 204 && !parse) return undefined as T;
   try {
-    return await response.json() as T;
+    const payload: unknown = await response.json();
+    init?.signal?.throwIfAborted();
+    return parse ? parse(payload) : payload as T;
   } catch (error) {
     if (init?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    throw new ApiError('服务返回的数据无法读取。请稍后重试。', 'HTTP_ERROR', response.status, response.headers.get('X-Request-ID') ?? undefined);
+  }
+}
+
+async function parseSseQuery(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<QueryResult> {
+  const handlers = signal ? queryStreamHandlers.get(signal) : undefined;
+  const headerRequestId = response.headers.get('X-Request-ID') ?? undefined;
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ApiError('服务返回的数据无法读取。请稍后重试。', 'HTTP_ERROR', response.status, headerRequestId);
+  }
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let dataLines: string[] = [];
+  let finalResult: QueryResult | null = null;
+
+  const handlePayload = (rawData: string) => {
+    signal?.throwIfAborted();
+    const trimmed = rawData.trim();
+    if (!trimmed) return;
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid event');
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      throw new ApiError('服务返回的数据无法读取。请稍后重试。', 'HTTP_ERROR', response.status, headerRequestId);
+    }
+    const type = payload.type;
+    if (type === 'stage' && (payload.stage === 'rewriting' || payload.stage === 'retrieving' || payload.stage === 'generating')) {
+      handlers?.onStage?.(payload.stage);
+    } else if (type === 'evidence') {
+      const evidence = validateQueryPayload(payload, parseQueryEvidence, response);
+      handlers?.onEvidence?.(evidence.sources, evidence.debug);
+    } else if (type === 'delta' && typeof payload.text === 'string') {
+      handlers?.onDelta?.(payload.text);
+    } else if (type === 'done') {
+      finalResult = validateQueryPayload(payload, parseQueryResult, response);
+    } else if (type === 'error') {
+      const code = typeof payload.code === 'string' && payload.code ? payload.code : 'HTTP_ERROR';
+      const detail = typeof payload.detail === 'string' && payload.detail ? payload.detail : '请求失败';
+      const status = typeof payload.status === 'number' ? payload.status : 500;
+      const reqId = typeof payload.request_id === 'string' ? payload.request_id : headerRequestId;
+      const message = typeof errorMessages[code] === 'string' ? errorMessages[code] : detail;
+      throw new ApiError(message, code, status, reqId);
+    }
+  };
+
+  const consumeLines = (atEnd = false) => {
+    while (true) {
+      const end = buffer.search(/[\r\n]/);
+      if (end < 0) return;
+      // A CRLF separator may be split between network chunks.
+      if (buffer[end] === '\r' && end === buffer.length - 1 && !atEnd) return;
+      const line = buffer.slice(0, end);
+      const separatorLength = buffer[end] === '\r' && buffer[end + 1] === '\n' ? 2 : 1;
+      buffer = buffer.slice(end + separatorLength);
+      if (line === '') {
+        const data = dataLines.join('\n');
+        dataLines = [];
+        handlePayload(data);
+        if (finalResult) return;
+      } else if (line.startsWith('data:')) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      consumeLines();
+      signal?.throwIfAborted();
+      if (finalResult) return finalResult;
+    }
+    buffer += decoder.decode();
+    // SSE events are committed only by a blank line; discard an unfinished frame.
+    consumeLines(true);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('连接中断，未能接收完整回答。请重试。', 'NETWORK_ERROR', 0, headerRequestId);
+  } finally {
+    try { await reader.cancel(); } catch { /* Stream already closed. */ }
+  }
+
+  if (!finalResult) {
+    throw new ApiError('服务返回的数据不完整。请重试。', 'HTTP_ERROR', response.status, headerRequestId);
+  }
+  return finalResult;
+}
+
+async function queryRequest(
+  question: string,
+  documentIds?: string[],
+  signal?: AbortSignal,
+  history?: ConversationTurn[],
+  topK = 5,
+): Promise<QueryResult> {
+  const init: RequestInit = {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    },
+    body: JSON.stringify({
+      question,
+      top_k: topK,
+      include_debug: true,
+      ...(documentIds !== undefined ? { document_ids: documentIds } : {}),
+      ...(history?.length ? { history } : {}),
+    }),
+  };
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase}/api/v1/query`, init);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    throw new ApiError('连接不到 RAG 服务。请确认后端已启动，并检查服务地址后重试。', 'NETWORK_ERROR');
+  }
+  if (!response.ok) {
+    let detail = `请求失败（${response.status}）`;
+    let code = response.status === 409 ? 'INDEX_REBUILD_REQUIRED' : 'HTTP_ERROR';
+    let requestId = response.headers.get('X-Request-ID') ?? undefined;
+    try {
+      const body: unknown = await response.json();
+      if (body && typeof body === 'object') {
+        const envelope = body as Record<string, unknown>;
+        detail = legacyDetail(envelope.detail, detail);
+        if (typeof envelope.code === 'string' && envelope.code) code = envelope.code;
+        if (typeof envelope.request_id === 'string' && envelope.request_id) requestId = envelope.request_id;
+      }
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    }
+    const message = typeof errorMessages[code] === 'string' ? errorMessages[code] : detail;
+    throw new ApiError(message, code, response.status, requestId);
+  }
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+  if (contentType.includes('text/event-stream') && response.body) {
+    return parseSseQuery(response, signal);
+  }
+  try {
+    const payload: unknown = await response.json();
+    signal?.throwIfAborted();
+    return validateQueryPayload(payload, parseQueryResult, response);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
     throw new ApiError('服务返回的数据无法读取。请稍后重试。', 'HTTP_ERROR', response.status, response.headers.get('X-Request-ID') ?? undefined);
   }
 }
@@ -188,6 +408,14 @@ export const api = {
     }),
   health: () => request<Health>('/health'),
   documents: () => request<DocumentRecord[]>('/api/v1/documents'),
+  documentChunks: (documentId: string, signal?: AbortSignal, page = 1, query = '') => {
+    const params = new URLSearchParams({ page: String(page), page_size: String(chunksPerPage) });
+    if (query) params.set('q', query);
+    return request<DocumentChunksResponse | DocumentChunkPage>(
+      `/api/v1/documents/${encodeURIComponent(documentId)}/chunks?${params}`, { signal },
+      (value) => parseDocumentChunks(value, documentId, page, chunksPerPage, Boolean(query)),
+    );
+  },
   upload: async (file: File) => {
     const body = new FormData();
     body.append('file', file);
@@ -195,13 +423,8 @@ export const api = {
   },
   remove: (documentId: string) =>
     request<void>(`/api/v1/documents/${encodeURIComponent(documentId)}`, { method: 'DELETE' }),
-  query: (question: string, documentIds?: string[], signal?: AbortSignal, history?: ConversationTurn[]) =>
-    request<QueryResult>('/api/v1/query', {
-      method: 'POST',
-      signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question, top_k: 5, include_debug: true, ...(documentIds !== undefined ? { document_ids: documentIds } : {}), ...(history?.length ? { history } : {}) }),
-    }),
+  query: (question: string, documentIds?: string[], signal?: AbortSignal, history?: ConversationTurn[], topK = 5) =>
+    queryRequest(question, documentIds, signal, history, topK),
   rebuild: (reparseDocuments = false) =>
     request<{ status: string; chunks_reembedded: number }>(`/api/v1/index/rebuild${reparseDocuments ? '?reparse_documents=true' : ''}`, { method: 'POST' }),
   chunkPreview: async (file: File, strategy: ChunkPreview['strategy'], maxChars: number, overlap: number) => {

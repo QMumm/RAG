@@ -113,7 +113,9 @@ def test_http_reprocessing_refreshes_existing_source_and_preserves_document_sele
             'question': 'neural networks', 'document_ids': [document.document_id],
         })
         assert result.status_code == 200
-        assert result.json()['sources'][0]['text'] == '[第 7 页]\nDeep Learning uses neural networks.'
+        assert result.json()['sources'][0]['text'] == (
+            '[第 7 页]\nDeep Learning uses neural networks.'
+        )
         assert result.json()['sources'][0]['page_end'] == 7
     assert repository.list_documents()[0].document_id == document.document_id
 

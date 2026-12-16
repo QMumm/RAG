@@ -20,9 +20,13 @@
 
 OpenAI Responses、Anthropic Messages 和 Gemini 原生 API 用于回答生成；向量支持 Ollama、OpenAI 兼容服务和本机 FastEmbed。应用按所选协议发送请求，调用失败时不会自动切换。使用第三方网关时，需确认它支持对应协议，且 API Key 有权访问所选模型。
 
-Responses、Anthropic 和 Gemini 适配器使用非流式请求。Responses 设置 `store=false`，读取已完成回答中的文本；Anthropic 使用 `x-api-key` 和 `anthropic-version: 2023-06-01`，单次回答最多请求 2048 个输出 token；Gemini 用 `x-goog-api-key` 请求头传 Key。适配器只提取回答正文，跳过推理、工具调用和 Gemini thought 内容；无正文、被拦截或无效响应会报模型错误。
+工作台请求 `POST /api/v1/query`，用 `Accept: text/event-stream, application/json` 优先接收阶段进度、来源和回答，也能读取完整 JSON。自行调用 API 时，可用 `POST /api/v1/query/stream` 明确请求事件流，或对 `POST /api/v1/query` 指定 `Accept: application/json` 获取完整结果。
 
-Ollama 和 OpenAI Chat 会检查服务提供的完成状态：Ollama 的 `done` 必须为布尔值 `true`，`done_reason` 必须为 `stop`；OpenAI Chat 的 `finish_reason` 必须为 `stop`。截断、过滤、工具调用等结束状态以及显式空状态会使业务查询和连接测试返回模型错误。兼容网关完全省略这些字段时，适配器接受非空正文，但无法判断回答是否被截断。
+Ollama、OpenAI Chat Completions、Responses、Anthropic Messages 和 Gemini 均已实现流式生成。使用兼容网关时，请确认它支持所选协议的流式输出。连接测试通过后，还可在工作台用示例资料发起一次提问，确认能收到完整回答。
+
+Responses 设置 `store=false`。Anthropic 使用 `x-api-key` 和 `anthropic-version: 2023-06-01`，单次回答最多请求 2048 个输出 token。Gemini 用 `x-goog-api-key` 请求头传 Key。这三种适配器只提取回答正文，跳过推理、工具调用和 Gemini thought 内容。无正文、被拦截或无效响应会报模型错误。
+
+流式回答必须包含非空正文和结束标记。Ollama 需要 `done: true`，若提供 `done_reason`，其值必须为 `stop`。OpenAI Chat 需要 `finish_reason: "stop"` 以及 `[DONE]`。缺少结束标记或回答被截断时，工作台会提示生成失败。非流式请求也会校验服务返回的结束状态，但兼容网关完全省略这些字段时，适配器接受非空正文，无法判断回答是否被截断。
 
 模型服务需要支持选定的协议；聊天模型和向量模型应分别支持对应任务。自建 vLLM、LM Studio 或其他服务只要提供相应的 OpenAI 兼容端点，即可通过此入口连接。
 

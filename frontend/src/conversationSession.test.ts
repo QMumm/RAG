@@ -25,6 +25,13 @@ describe('Current-tab conversation session', () => {
     expect(localStorage.getItem(conversationSessionKey)).toBeNull();
   });
 
+  it('preserves optional per-entry topK through session storage', () => {
+    expect(saveConversationSession(snapshot({ chat: [entry({ topK: 8 })] }))).toBe(true);
+    const restored = loadConversationSession();
+    expect(restored.issue).toBeNull();
+    expect(restored.snapshot.chat[0].topK).toBe(8);
+  });
+
   it('writes only conversation fields and leaves out debug, model settings and extra fields', () => {
     const item = entry();
     Object.assign(item.result!, { debug: { secret: 'candidate-internals' }, api_key: 'credential-example' });
@@ -87,6 +94,10 @@ describe('Current-tab conversation session', () => {
     ['completed without answer', { schemaVersion: 1, ...snapshot(), chat: [entry({ result: null })] }],
     ['bad source page', { schemaVersion: 1, ...snapshot(), chat: [entry({ result: { answer, sources: [{ ...entry().result!.sources[0], page_number: -1 }] } })] }],
     ['reversed page range', { schemaVersion: 1, ...snapshot(), chat: [entry({ result: { answer, sources: [{ ...entry().result!.sources[0], page_end: 1 }] } })] }],
+    ['zero topK', { schemaVersion: 1, ...snapshot(), chat: [entry({ topK: 0 })] }],
+    ['excessive topK', { schemaVersion: 1, ...snapshot(), chat: [entry({ topK: 21 })] }],
+    ['fractional topK', { schemaVersion: 1, ...snapshot(), chat: [entry({ topK: 3.5 })] }],
+    ['string topK', { schemaVersion: 1, ...snapshot(), chat: [{ ...entry(), topK: '8' }] }],
   ])('rejects the entire %s snapshot on repeated reads, then clears it on saving the new conversation', (_label, invalid) => {
     store(invalid);
     sessionStorage.setItem('other-data', 'keep');

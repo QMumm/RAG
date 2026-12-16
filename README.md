@@ -6,14 +6,14 @@
 
 ## 核心功能
 
-- **多格式文档**：支持 TXT、Markdown、PDF、DOCX，提供上传、删除和重新解析；PDF 引用保留页码。
+- **多格式文档**：支持 TXT、Markdown、PDF、DOCX，提供上传、删除、重新解析、资料筛选与已入库切分片段预览；PDF 引用保留页码。
 - **切分实验**：支持段落感知、固定长度和 Markdown 标题切分，可调整长度与重叠并预览结果。
 - **混合检索**：结合 BM25 和 Chroma 向量检索，通过 RRF 融合排名，可选 CrossEncoder 或 Cohere 重排。
 - **可追溯问答**：支持按单份或多份资料提问，补充命中片段的相邻上下文，展示来源正文与页码范围。
 - **连续问答**：结合最近同资料范围的问答理解追问，重新检索后生成回答；自动保存当前页签的对话、草稿与资料选择。
 - **阅读与整理**：支持 Markdown 表格和代码块、引用定位、回答与代码复制，以及 Markdown 对话导出。
 - **灵活模型配置**：回答支持 Ollama、OpenAI Chat Completions / Responses、Anthropic Messages 和 Gemini；向量与重排服务可独立选择。
-- **检索过程可视化**：查看各阶段候选、分数、数量与耗时，比较不同策略的效果。
+- **检索过程可视化**：流式展示回答与阶段进度，支持调节检索片段数（Top-K），查看各阶段候选、相对分值条、RRF/精排排名来源与耗时占比，并支持浅色 / 深色主题切换。
 - **持久化与评估**：使用 SQLite 和 Chroma 保存资料及索引，支持索引重建、离线检索评估与基线回归检查。
 
 ## 技术栈
@@ -79,6 +79,10 @@ npm run dev
 
 在资料列表中勾选文件可限定提问范围。“切分实验”可独立预览不同切分参数，不修改知识库。
 
+点击资料旁的片段预览按钮可按页加载已入库正文，每页最多 50 段，支持直接跳页。关键词和 PDF 页码筛选覆盖整份文档，例如输入「第 121 页」可定位该页片段。筛选后回到第一页，片段编号与复制内容保持原样。加载失败时可按原页码和筛选条件重试。
+
+检索链路中，每个阶段的候选每页显示 8 项，可翻页查看全部结果及完整原文。分值条始终与该阶段的全部候选比较，切换所检查的问题后回到第一页。
+
 回答支持 Markdown 标题、列表、表格和代码块，点击 `[1]`、`[2]` 等引用编号可定位来源。可复制回答或代码，并将对话与来源导出为 Markdown。
 
 支持连续追问，例如先问“RAG 的两个阶段是什么？”，再问“展开第二点”。系统结合最近同资料范围的问答补全检索问题，每轮重新检索来源。当前页签自动保存问答与草稿，刷新后可恢复；长期保存可使用导出功能。停止回答、修改问题、重试及保存规则见[连续问答与会话](docs/conversation.md)。
@@ -124,17 +128,29 @@ pip install -e ".[local-reranker]"
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /health` | 查看服务、文档与索引状态 |
+| `GET /health` | 查看服务、模型、文档与索引状态 |
 | `GET /api/v1/documents` | 获取文档列表 |
+| `GET /api/v1/documents/{document_id}/chunks` | 查看已入库文档的切分片段与字数统计 |
 | `POST /api/v1/documents` | 上传文档并建立索引 |
 | `DELETE /api/v1/documents/{document_id}` | 删除文档及其索引 |
 | `POST /api/v1/chunk-preview` | 预览文本切分 |
-| `POST /api/v1/query` | 检索并生成回答 |
+| `POST /api/v1/query` | 检索并生成回答（请求头含 `Accept: text/event-stream` 时返回 SSE 流） |
+| `POST /api/v1/query/stream` | 流式检索并逐段输出阶段进度、来源证据与回答（SSE） |
 | `POST /api/v1/index/rebuild` | 重建向量索引，可选重新解析文档 |
 | `GET /api/v1/model-settings` | 获取模型配置，不返回密钥原文 |
 | `PUT /api/v1/model-settings` | 保存并应用模型配置 |
 | `POST /api/v1/model-settings/test` | 测试模型连接 |
 | `POST /api/v1/model-settings/models` | 获取模型列表 |
+
+片段接口示例为 `GET /api/v1/documents/{document_id}/chunks?page=2&page_size=50&q=BM25`。传入以下任一参数即启用分页，省略全部参数时沿用完整文档响应。
+
+| 参数 | 说明 |
+| --- | --- |
+| `page` | 从 1 开始，默认 1。超出末页时返回末页，无匹配时返回第 1 页和空数组 |
+| `page_size` | 每页 1–100 段，默认 50 |
+| `q` | 最多 500 个字符，忽略首尾空白与大小写，按字面内容匹配正文或 PDF 页码标签 |
+
+分页响应的 `page` 和 `page_size` 表示实际页码和每页容量。`matched_count` 是筛选后的总段数，`chunks` 仅含当页片段，`index` 保留原文从 0 开始的序号。`chunk_count`、`total_chars`、`min_chars`、`max_chars` 和 `max_page` 始终按整份文档统计，其中 `max_page` 是已入库片段中的最大 PDF 页码，没有页码时为 `null`。
 
 上传示例资料：
 
@@ -173,18 +189,18 @@ curl.exe -F "file=@data/examples/rag_intro.md" http://127.0.0.1:8000/api/v1/docu
 
 ## 测试与评估
 
-运行后端测试：
+在项目根目录使用已安装开发依赖的虚拟环境运行代码检查与后端测试。
 
 ```powershell
+.\.venv\Scripts\python.exe -m ruff check src tests scripts
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-运行前端测试与生产构建：
+从项目根目录运行前端测试与生产构建。首次安装或锁文件变动后先运行 `npm --prefix frontend ci`。
 
 ```powershell
-cd frontend
-npm test
-npm run build
+npm --prefix frontend test
+npm --prefix frontend run build
 ```
 
 在项目根目录执行离线 BM25 评估与基线比较：
@@ -197,6 +213,30 @@ npm run build
 
 内置教学集包含 6 篇资料、35 个问题，输出 P@k、R@k、nDCG@k、Hit@k 和 MRR。评估结果用于比较实验与检索回归，详见[检索评估与回归检查](docs/evaluation-regression.md)。使用实际模型检查上传、问答、重建与删除流程，参见[端到端测试](docs/smoke-test.md)。
 
+## 上传 GitHub 前的检查
+
+先按[测试与评估](#测试与评估)运行 Ruff、后端测试、前端测试、生产构建和 BM25 基线比较。仓库的 [GitHub Actions 工作流](.github/workflows/ci.yml)会在推送和创建拉取请求时运行这些检查，使用 Python 3.11 和 Node.js 20。
+
+在项目根目录检查工作区，特别留意 `??` 标记的新文件。新增的前端组件、接口校验模块和回归测试需要随引用它们的代码一起提交。
+
+```powershell
+git status --short --untracked-files=all
+git diff --check
+.\.venv\Scripts\python.exe scripts/check_release_safety.py
+```
+
+按文件选择要暂存的改动。保留 `.env.example`、`frontend/package-lock.json`、`data/examples/` 和 `data/evaluation/`。本机的 `.env`、上传原件、知识库、模型设置、依赖目录和构建产物应留在本地。自定义 `DATA_DIR` 时也要检查该目录是否会被 Git 收录。
+
+暂存后核对即将提交的文件和差异，再运行一次发布检查。
+
+```powershell
+git diff --cached --stat
+git diff --cached --check
+.\.venv\Scripts\python.exe scripts/check_release_safety.py
+```
+
+发布脚本检查已跟踪文件、未被忽略的新文件和已暂存的改动，识别常见本地文件路径和项目使用的 API Key 赋值。它不会检查提交历史或识别所有敏感内容。分享日志、评估报告和示例文档前，请人工复核正文。检查失败时参考[故障排查](docs/troubleshooting.md#发布检查与本地清理)。
+
 ## 项目结构
 
 ```text
@@ -206,7 +246,7 @@ npm run build
 ├── data/examples/      # 示例资料
 ├── data/evaluation/    # 版本化教学评估集
 ├── docs/               # 使用指南与设计说明
-├── scripts/            # 评估与端到端测试脚本
+├── scripts/            # 发布检查、评估与端到端测试脚本
 ├── tests/              # 后端测试
 └── main.py             # FastAPI 入口
 ```
