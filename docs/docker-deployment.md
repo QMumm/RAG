@@ -6,6 +6,22 @@ Docker Compose 会构建前端和 FastAPI 后端镜像。默认 Ollama 模型服
 
 需要 Docker Engine 或 Docker Desktop，并安装 Docker Compose v2.24 或更新版本。
 
+默认后端基础镜像为 `python:3.11-slim`。如果 Docker Hub 镜像代理返回 403 或无法拉取，可在构建时临时换用其他兼容镜像，例如 AWS Public ECR 上的 Python 官方镜像。
+
+PowerShell：
+
+```powershell
+$env:PYTHON_BASE_IMAGE = "public.ecr.aws/docker/library/python:3.11-slim"
+docker compose --profile local-models up -d --build
+Remove-Item Env:PYTHON_BASE_IMAGE
+```
+
+Linux 或 macOS：
+
+```shell
+PYTHON_BASE_IMAGE=public.ecr.aws/docker/library/python:3.11-slim docker compose --profile local-models up -d --build
+```
+
 在仓库根目录复制环境变量示例文件。
 
 ```powershell

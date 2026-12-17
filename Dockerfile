@@ -1,3 +1,5 @@
+ARG PYTHON_BASE_IMAGE=python:3.11-slim
+
 FROM node:24-bookworm-slim AS frontend-build
 
 WORKDIR /build/frontend
@@ -11,7 +13,7 @@ COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=frontend-build /build/frontend/dist /usr/share/nginx/html
 EXPOSE 80
 
-FROM python:3.11-slim AS backend
+FROM ${PYTHON_BASE_IMAGE} AS backend
 
 ENV DATA_DIR=/app/data \
     PYTHONDONTWRITEBYTECODE=1 \
