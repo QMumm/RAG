@@ -26,6 +26,10 @@
 | 检索 | jieba、BM25、向量检索、RRF |
 | 测试 | pytest、Vitest、Testing Library、GitHub Actions |
 
+## Docker 部署
+
+Docker Compose 部署前端、后端和持久化数据卷的步骤见[Docker 部署指南](docs/docker-deployment.md)。默认 Ollama 模型方案可通过 `docker compose --profile local-models up -d --build` 启动。
+
 ## 快速开始
 
 以下命令在项目根目录的 Windows PowerShell 中执行。
@@ -33,7 +37,7 @@
 ### 环境要求
 
 - Python 3.11 或 3.12
-- Node.js 20、npm
+- Node.js 24、npm
 - Ollama（默认模型方案）；也可使用[其他模型服务](docs/model-configuration.md)
 
 ### 1. 安装后端依赖
@@ -218,6 +222,7 @@ curl.exe -F "file=@data/examples/rag_intro.md" http://127.0.0.1:8000/api/v1/docu
 - [检索评估与回归检查](docs/evaluation-regression.md)：指标、基线与 CI 配置。
 - [故障排查](docs/troubleshooting.md)：错误码、索引恢复与日志定位。
 - [路线图](docs/roadmap.md)：后续功能与改进方向。
+- [Docker 部署指南](docs/docker-deployment.md)：Compose 服务、模型配置和数据持久化。
 
 ## 许可证
 

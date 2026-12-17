@@ -1,0 +1,43 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://ollama:11434}
+    expose:
+      - "8000"
+    volumes:
+      - rag-data:/app/data
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${RAG_BIND_ADDRESS:-127.0.0.1}:${RAG_HTTP_PORT:-8080}:80"
+    restart: unless-stopped
+
+  ollama:
+    image: "${OLLAMA_IMAGE:-ollama/ollama:latest}"
+    profiles:
+      - local-models
+    expose:
+      - "11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  rag-data:
+  ollama-models:
