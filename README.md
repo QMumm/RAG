@@ -187,55 +187,11 @@ curl.exe -F "file=@data/examples/rag_intro.md" http://127.0.0.1:8000/api/v1/docu
 
 `history` 按时间顺序传入，最多 3 轮，总计不超过 12000 个字符。追问使用当前回答模型补全检索问题，再按本次资料范围检索；省略 `history` 时执行独立问答。字段限制、范围规则与调试示例见[连续问答与会话](docs/conversation.md)。
 
-## 测试与评估
+## 检索评估
 
-在项目根目录使用已安装开发依赖的虚拟环境运行代码检查与后端测试。
+项目包含离线检索评估功能，可使用仓库中的教学数据集比较 BM25、向量检索、RRF 和重排结果。指标说明、运行方法与适用范围见[检索评估与回归检查](docs/evaluation-regression.md)。
 
-```powershell
-.\.venv\Scripts\python.exe -m ruff check src tests scripts
-.\.venv\Scripts\python.exe -m pytest
-```
-
-从项目根目录运行前端测试与生产构建。首次安装或锁文件变动后先运行 `npm --prefix frontend ci`。
-
-```powershell
-npm --prefix frontend test
-npm --prefix frontend run build
-```
-
-在项目根目录执行离线 BM25 评估与基线比较：
-
-```powershell
-.\.venv\Scripts\python.exe scripts/evaluate.py --lexical-only --baseline docs/evaluation-baseline.json --output evaluation-report.json --comparison-output evaluation-comparison.json
-```
-
-自动测试与离线 BM25 评估无需启动模型服务。去掉 `--lexical-only` 可评估向量检索、RRF 和已配置的重排器，需要相应模型服务；评估不调用回答生成模型。
-
-内置教学集包含 6 篇资料、35 个问题，输出 P@k、R@k、nDCG@k、Hit@k 和 MRR。评估结果用于比较实验与检索回归，详见[检索评估与回归检查](docs/evaluation-regression.md)。使用实际模型检查上传、问答、重建与删除流程，参见[端到端测试](docs/smoke-test.md)。
-
-## 上传 GitHub 前的检查
-
-先按[测试与评估](#测试与评估)运行 Ruff、后端测试、前端测试、生产构建和 BM25 基线比较。仓库的 [GitHub Actions 工作流](.github/workflows/ci.yml)会在推送和创建拉取请求时运行这些检查，使用 Python 3.11 和 Node.js 20。
-
-在项目根目录检查工作区，特别留意 `??` 标记的新文件。新增的前端组件、接口校验模块和回归测试需要随引用它们的代码一起提交。
-
-```powershell
-git status --short --untracked-files=all
-git diff --check
-.\.venv\Scripts\python.exe scripts/check_release_safety.py
-```
-
-按文件选择要暂存的改动。保留 `.env.example`、`frontend/package-lock.json`、`data/examples/` 和 `data/evaluation/`。本机的 `.env`、上传原件、知识库、模型设置、依赖目录和构建产物应留在本地。自定义 `DATA_DIR` 时也要检查该目录是否会被 Git 收录。
-
-暂存后核对即将提交的文件和差异，再运行一次发布检查。
-
-```powershell
-git diff --cached --stat
-git diff --cached --check
-.\.venv\Scripts\python.exe scripts/check_release_safety.py
-```
-
-发布脚本检查已跟踪文件、未被忽略的新文件和已暂存的改动，识别常见本地文件路径和项目使用的 API Key 赋值。它不会检查提交历史或识别所有敏感内容。分享日志、评估报告和示例文档前，请人工复核正文。检查失败时参考[故障排查](docs/troubleshooting.md#发布检查与本地清理)。
+评估结果用于比较固定数据集和实验条件下的检索变化，不代表其他语料或真实使用场景中的通用性能。
 
 ## 项目结构
 
@@ -260,7 +216,6 @@ git diff --cached --check
 - [PDF 文本提取与重新解析](docs/pdf-text-recovery.md)：文本处理机制与资料维护。
 - [RAG 学习路线](docs/learning-path.md)：切分、召回、融合、重排与评估实验。
 - [检索评估与回归检查](docs/evaluation-regression.md)：指标、基线与 CI 配置。
-- [端到端测试](docs/smoke-test.md)：使用实际模型验证完整流程。
 - [故障排查](docs/troubleshooting.md)：错误码、索引恢复与日志定位。
 - [路线图](docs/roadmap.md)：后续功能与改进方向。
 

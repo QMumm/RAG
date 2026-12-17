@@ -40,3 +40,6 @@ models/
 *.pt
 *.bin
 *.safetensors
+
+# Local-only development documentation
+/local_docs/
